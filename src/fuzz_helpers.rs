@@ -137,6 +137,10 @@ impl Chain<Hash, BlockNumber> for FuzzChain {
 			.cloned()
 			.collect::<Vec<_>>())
 	}
+
+	fn block_number(&self, hash: Hash) -> Option<BlockNumber> {
+		(hash <= 15).then(|| Self::number(hash))
+	}
 }
 
 struct RandomnessStream<'a> {

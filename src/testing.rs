@@ -136,6 +136,10 @@ pub mod chain {
 
 			Ok(ancestry)
 		}
+
+		fn block_number(&self, hash: &'static str) -> Option<u32> {
+			self.inner.get(hash).map(|record| record.number)
+		}
 	}
 }
 
@@ -219,6 +223,10 @@ pub mod environment {
 			block: &'static str,
 		) -> Result<Vec<&'static str>, Error> {
 			self.chain.lock().ancestry(base, block)
+		}
+
+		fn block_number(&self, hash: &'static str) -> Option<u32> {
+			self.chain.lock().block_number(hash)
 		}
 	}
 
