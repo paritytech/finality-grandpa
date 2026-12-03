@@ -1053,7 +1053,7 @@ where
 
 	// then precommits.
 	for crate::SignedPrecommit { precommit, id, signature } in catch_up.precommits {
-		match round.import_precommit(env, precommit, id, signature) {
+		match round.import_precommit(env, id, vec![(precommit, signature)]) {
 			Ok(_) => {},
 			Err(e) => {
 				trace!(
@@ -1451,6 +1451,48 @@ mod tests {
 			.run_until(env.finalized_stream().into_future().map(move |(msg, _)| msg.unwrap().2));
 
 		assert_eq!(finalized, commit);
+	}
+
+	#[test]
+	fn import_commit_with_votes_below_round_base() {
+		let local_id = Id(5);
+		let voters = VoterSet::new([local_id, Id(1), Id(2), Id(3)].iter().map(|id| (*id, 1)))
+			.expect("nonempty");
+
+		let (network, _routing_task) = testing::environment::make_network();
+		let env = Arc::new(Environment::new(network, local_id));
+		env.with_chain(|chain| chain.push_blocks(GENESIS_HASH, &["A", "B", "C"]));
+
+		let block = |hash| (hash, env.with_chain(|chain| chain.number(hash)));
+		let make_precommit = |hash, id: Id| {
+			let (target_hash, target_number) = block(hash);
+			SignedPrecommit {
+				precommit: Precommit { target_hash, target_number },
+				signature: Signature(id.0),
+				id,
+			}
+		};
+
+		let (target_hash, target_number) = block("C");
+		let make_commit = |precommits| Commit { target_hash, target_number, precommits };
+
+		let votes_for_target = vec![make_precommit("C", Id(1)), make_precommit("C", Id(2))];
+		// neither of the equivocating votes is a descendant of the round base "B".
+		let equivocation = vec![make_precommit(GENESIS_HASH, Id(3)), make_precommit("A", Id(3))];
+
+		let (finalized_sender, _finalized_receiver) = mpsc::unbounded();
+		let mut round =
+			VotingRound::new(1, voters, block("B"), None, finalized_sender, env.clone());
+
+		// 2/4 votes for the target are below the threshold of 3, the commit is invalid.
+		let commit = make_commit(votes_for_target.clone());
+		assert_eq!(round.check_and_import_from_commit(&commit).unwrap(), None);
+		assert_eq!(round.precommit_ids().count(), 0);
+
+		// the equivocation makes the commit valid, but it can't be imported into the round.
+		let commit = make_commit([equivocation, votes_for_target].concat());
+		assert_eq!(round.check_and_import_from_commit(&commit).unwrap(), Some(block("C")));
+		assert_eq!(round.precommit_ids().collect::<Vec<_>>(), vec![Id(1), Id(2)]);
 	}
 
 	#[test]

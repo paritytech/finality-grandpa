@@ -71,7 +71,10 @@ mod std {
 	}
 }
 
-use crate::{std::vec::Vec, voter_set::VoterSet};
+use crate::{
+	std::{collections::BTreeMap, vec::Vec},
+	voter_set::VoterSet,
+};
 #[cfg(feature = "derive-codec")]
 use parity_scale_codec::{Decode, DecodeWithMemTracking, Encode};
 use round::ImportResult;
@@ -205,6 +208,9 @@ pub trait Chain<H: Eq, N: Copy + BlockNumberOps> {
 			Err(Error::NotDescendent) => false,
 		}
 	}
+
+	/// Returns the number of the given block, if it is known.
+	fn block_number(&self, hash: H) -> Option<N>;
 }
 
 /// An equivocation (double-vote) in a given round.
@@ -423,10 +429,19 @@ impl CommitValidationResult {
 ///
 /// For a commit to be valid the round ghost is calculated using the precommits
 /// in the commit message, making sure that it exists and that it is the same
-/// as the commit target. The precommit with the lowest block number is used as
-/// the round base.
+/// as the commit target. The lowest block on the chain of the commit target
+/// that has a precommit is used as the round base, or the commit target itself
+/// if there is none.
+///
+/// A voter with two different precommits is equivocating and counted as voting
+/// for all blocks, its precommits don't need to be descendants of the round
+/// base. Any other precommit that is not a descendant of the round base is
+/// ignored.
 ///
 /// Signatures on precommits are assumed to have been checked.
+///
+/// The `target_number` of the commit isn't signed by anyone. The commit is only valid
+/// if [`Chain::block_number`] of `target_hash` returns `target_number`.
 ///
 /// Duplicate votes or votes from voters not in the voter-set will be ignored,
 /// but it is recommended for the caller of this function to remove those at
@@ -442,8 +457,15 @@ where
 	I: Clone + Ord + Eq + std::fmt::Debug,
 	S: Clone + Eq,
 {
-	let mut validation_result =
-		CommitValidationResult { num_precommits: commit.precommits.len(), ..Default::default() };
+	let mut validation_result = CommitValidationResult {
+		valid: false,
+		num_precommits: commit.precommits.len(),
+		..Default::default()
+	};
+
+	if chain.block_number(commit.target_hash.clone()) != Some(commit.target_number) {
+		return Ok(validation_result)
+	}
 
 	// filter any precommits by voters that are not part of the set
 	let valid_precommits = commit
@@ -459,30 +481,39 @@ where
 		})
 		.collect::<Vec<_>>();
 
-	// the base of the round should be the lowest block for which we can find a
-	// precommit (any vote would only have been accepted if it was targetting a
-	// block higher or equal to the round base)
-	let base = match valid_precommits
-		.iter()
-		.map(|signed| &signed.precommit)
-		.min_by_key(|precommit| precommit.target_number)
-		.map(|precommit| (precommit.target_hash.clone(), precommit.target_number))
-	{
-		None => return Ok(validation_result),
-		Some(base) => base,
-	};
-
-	// check that all precommits are for blocks that are equal to or descendants
-	// of the round base
-	let all_precommits_higher_than_base = valid_precommits.iter().all(|signed| {
-		chain.is_equal_or_descendent_of(base.0.clone(), signed.precommit.target_hash.clone())
-	});
-
-	if !all_precommits_higher_than_base {
+	if valid_precommits.is_empty() {
 		return Ok(validation_result)
 	}
 
-	let mut equivocated = std::collections::BTreeSet::new();
+	// the base of the round is the lowest voted block on the chain of the commit
+	// target, or the commit target itself if there is none. the precommit with the
+	// lowest block number can't be used, as it might be an equivocating vote on
+	// another fork.
+	let base = valid_precommits
+		.iter()
+		.map(|signed| &signed.precommit)
+		.filter(|precommit| {
+			precommit.target_number < commit.target_number &&
+				chain.is_equal_or_descendent_of(
+					precommit.target_hash.clone(),
+					commit.target_hash.clone(),
+				)
+		})
+		.min_by_key(|precommit| precommit.target_number)
+		.map(|precommit| (precommit.target_hash.clone(), precommit.target_number))
+		.unwrap_or_else(|| (commit.target_hash.clone(), commit.target_number));
+
+	// the precommits of each voter, a voter with more than one is equivocating. two
+	// are enough to prove it, further ones are ignored by the round anyway.
+	let mut precommits = BTreeMap::<_, Vec<_>>::new();
+	for SignedPrecommit { precommit, id, signature } in &valid_precommits {
+		let votes = precommits.entry(id).or_default();
+		if votes.iter().any(|(p, s)| p == precommit && s == signature) {
+			validation_result.num_duplicated_precommits += 1;
+		} else if votes.len() < 2 {
+			votes.push((precommit.clone(), signature.clone()));
+		}
+	}
 
 	// add all precommits to the round with correct counting logic
 	let mut round = round::Round::new(round::RoundParams {
@@ -491,19 +522,14 @@ where
 		base,
 	});
 
-	for SignedPrecommit { precommit, id, signature } in &valid_precommits {
-		match round.import_precommit(chain, precommit.clone(), id.clone(), signature.clone())? {
-			ImportResult { equivocation: Some(_), .. } => {
-				validation_result.num_equivocations += 1;
-				// allow only one equivocation per voter, as extras are redundant.
-				if !equivocated.insert(id) {
-					return Ok(validation_result)
-				}
-			},
-			ImportResult { duplicated, .. } =>
-				if duplicated {
-					validation_result.num_duplicated_precommits += 1;
-				},
+	for (id, votes) in precommits {
+		match round.import_precommit(chain, id.clone(), votes) {
+			// a single precommit that is not for the round base or a descendant of it
+			// doesn't count for any block and is ignored.
+			Err(Error::NotDescendent) => {},
+			Ok(ImportResult { equivocation: Some(_), .. }) =>
+				validation_result.num_equivocations += 1,
+			Ok(_) => {},
 		}
 	}
 
@@ -623,7 +649,7 @@ mod tests {
 	#[test]
 	fn commit_validation() {
 		let mut chain = DummyChain::new();
-		chain.push_blocks(GENESIS_HASH, &["A"]);
+		chain.push_blocks(GENESIS_HASH, &["A", "B", "C"]);
 
 		let voters = VoterSet::new((1..=100).map(|id| (id, 1))).unwrap();
 
@@ -635,14 +661,18 @@ mod tests {
 
 		let mut precommits = Vec::new();
 		for id in 1..67 {
-			let precommit = make_precommit("C", 3, id);
+			let precommit = make_precommit("C", chain.number("C"), id);
 			precommits.push(precommit);
 		}
 
 		// we have still not reached threshold with 66/100 votes, so the commit
 		// is not valid.
 		let result = validate_commit(
-			&Commit { target_hash: "C", target_number: 3, precommits: precommits.clone() },
+			&Commit {
+				target_hash: "C",
+				target_number: chain.number("C"),
+				precommits: precommits.clone(),
+			},
 			&voters,
 			&chain,
 		)
@@ -652,10 +682,14 @@ mod tests {
 
 		// after adding one more commit targetting the same block we are over
 		// the finalization threshold and the commit should be valid
-		precommits.push(make_precommit("C", 3, 67));
+		precommits.push(make_precommit("C", chain.number("C"), 67));
 
 		let result = validate_commit(
-			&Commit { target_hash: "C", target_number: 3, precommits: precommits.clone() },
+			&Commit {
+				target_hash: "C",
+				target_number: chain.number("C"),
+				precommits: precommits.clone(),
+			},
 			&voters,
 			&chain,
 		)
@@ -666,7 +700,11 @@ mod tests {
 		// the commit target must be the exact same as the round precommit ghost
 		// that is calculated with the given precommits for the commit to be valid
 		let result = validate_commit(
-			&Commit { target_hash: "B", target_number: 2, precommits: precommits.clone() },
+			&Commit {
+				target_hash: "B",
+				target_number: chain.number("B"),
+				precommits: precommits.clone(),
+			},
 			&voters,
 			&chain,
 		)
@@ -691,20 +729,24 @@ mod tests {
 		// we add 66/100 precommits targeting block C
 		let mut precommits = Vec::new();
 		for id in 1..67 {
-			let precommit = make_precommit("C", 3, id);
+			let precommit = make_precommit("C", chain.number("C"), id);
 			precommits.push(precommit);
 		}
 
 		// we then add two equivocated votes targeting A and B
 		// from the 67th validator
-		precommits.push(make_precommit("A", 1, 67));
-		precommits.push(make_precommit("B", 2, 67));
+		precommits.push(make_precommit("A", chain.number("A"), 67));
+		precommits.push(make_precommit("B", chain.number("B"), 67));
 
 		// this equivocation is treated as "voting for all blocks", which means
 		// that block C will now have 67/100 votes and therefore it can be
 		// finalized.
 		let result = validate_commit(
-			&Commit { target_hash: "C", target_number: 3, precommits: precommits.clone() },
+			&Commit {
+				target_hash: "C",
+				target_number: chain.number("C"),
+				precommits: precommits.clone(),
+			},
 			&voters,
 			&chain,
 		)
@@ -712,6 +754,137 @@ mod tests {
 
 		assert!(result.is_valid());
 		assert_eq!(result.num_equivocations(), 1);
+	}
+
+	#[test]
+	fn commit_validation_with_equivocation_on_other_fork() {
+		let mut chain = DummyChain::new();
+		chain.push_blocks(GENESIS_HASH, &["A", "B", "C"]);
+		chain.push_blocks("A", &["X", "Y"]);
+
+		let voters = VoterSet::new((1..=100).map(|id| (id, 1))).unwrap();
+
+		let make_precommit = |target_hash, id| SignedPrecommit {
+			precommit: Precommit { target_hash, target_number: chain.number(target_hash) },
+			id,
+			signature: (),
+		};
+
+		// 66/100 precommits target block C, the 67th validator equivocates with
+		// one or both votes on a fork that doesn't include C. it is still
+		// treated as "voting for all blocks".
+		for equivocation in [["X", "B"], ["B", "X"], ["X", "Y"]] {
+			let mut precommits = (1..67).map(|id| make_precommit("C", id)).collect::<Vec<_>>();
+			precommits.extend(equivocation.map(|target| make_precommit(target, 67)));
+
+			let result = validate_commit(
+				&Commit { target_hash: "C", target_number: chain.number("C"), precommits },
+				&voters,
+				&chain,
+			)
+			.unwrap();
+
+			assert!(result.is_valid(), "{equivocation:?}");
+			assert_eq!(result.num_equivocations(), 1);
+		}
+	}
+
+	#[test]
+	fn commit_validation_with_target_below_all_precommits() {
+		let mut chain = DummyChain::new();
+		chain.push_blocks(GENESIS_HASH, &["A", "B", "C"]);
+		chain.push_blocks("A", &["X"]);
+
+		let voters = VoterSet::new((1..=100).map(|id| (id, 1))).unwrap();
+
+		let make_precommit = |target_hash, id| SignedPrecommit {
+			precommit: Precommit { target_hash, target_number: chain.number(target_hash) },
+			id,
+			signature: (),
+		};
+
+		// the votes are split between two forks, only their common ancestor A
+		// has 67/100 votes.
+		let mut precommits = (1..=40).map(|id| make_precommit("C", id)).collect::<Vec<_>>();
+		precommits.extend((41..=67).map(|id| make_precommit("X", id)));
+
+		let result = validate_commit(
+			&Commit { target_hash: "A", target_number: chain.number("A"), precommits },
+			&voters,
+			&chain,
+		)
+		.unwrap();
+
+		assert!(result.is_valid());
+	}
+
+	#[test]
+	fn commit_validation_with_wrong_target_number_is_invalid() {
+		let mut chain = DummyChain::new();
+		chain.push_blocks(GENESIS_HASH, &["A", "B", "C"]);
+
+		let voters = VoterSet::new((1..=4).map(|id| (id, 1))).unwrap();
+		let number_of_c = chain.number("C");
+
+		// 3/4 voters sign a precommit for "C" at its real number.
+		let validate = |commit_target_number| {
+			let precommits = (1..=3)
+				.map(|id| SignedPrecommit {
+					precommit: Precommit { target_hash: "C", target_number: number_of_c },
+					id,
+					signature: (),
+				})
+				.collect();
+
+			validate_commit(
+				&Commit { target_hash: "C", target_number: commit_target_number, precommits },
+				&voters,
+				&chain,
+			)
+			.unwrap()
+		};
+
+		assert!(validate(number_of_c).is_valid());
+
+		// the target number of the commit is not signed by anyone, a commit that
+		// claims a different number for "C" than the precommits must be invalid.
+		assert!(!validate(number_of_c + 1).is_valid(), "number above the signed one");
+		assert!(!validate(number_of_c - 1).is_valid(), "number below the signed one");
+		assert!(!validate(0).is_valid(), "number zero");
+	}
+
+	#[test]
+	fn commit_validation_single_vote_on_other_fork_is_ignored() {
+		let mut chain = DummyChain::new();
+		chain.push_blocks(GENESIS_HASH, &["A", "B", "C"]);
+		chain.push_blocks("A", &["X"]);
+
+		let voters = VoterSet::new((1..=100).map(|id| (id, 1))).unwrap();
+
+		let make_precommit = |target_hash, id| SignedPrecommit {
+			precommit: Precommit { target_hash, target_number: chain.number(target_hash) },
+			id,
+			signature: (),
+		};
+
+		let validate = |votes_for_c| {
+			// the vote for "X" is not on the chain of the commit target "C".
+			let mut precommits =
+				(1..=votes_for_c).map(|id| make_precommit("C", id)).collect::<Vec<_>>();
+			precommits.push(make_precommit("X", 100));
+
+			validate_commit(
+				&Commit { target_hash: "C", target_number: chain.number("C"), precommits },
+				&voters,
+				&chain,
+			)
+			.unwrap()
+		};
+
+		// the vote for "X" doesn't make the commit invalid
+		assert!(validate(67).is_valid());
+		// but it also doesn't count for "C"
+		assert!(!validate(66).is_valid());
 	}
 
 	#[test]
@@ -733,12 +906,16 @@ mod tests {
 		precommits.push(make_precommit("Z", 1, 1000));
 
 		for id in 1..=67 {
-			let precommit = make_precommit("C", 3, id);
+			let precommit = make_precommit("C", chain.number("C"), id);
 			precommits.push(precommit);
 		}
 
 		let result = validate_commit(
-			&Commit { target_hash: "C", target_number: 3, precommits: precommits.clone() },
+			&Commit {
+				target_hash: "C",
+				target_number: chain.number("C"),
+				precommits: precommits.clone(),
+			},
 			&voters,
 			&chain,
 		)

@@ -338,16 +338,19 @@ where
 		Ok(import_result)
 	}
 
-	/// Import a precommit. Returns an equivocation proof, if the vote is an
-	/// equivocation, and a bool indicating if the vote is duplicated (see `ImportResult`).
+	/// Import the precommits of a voter. Returns an equivocation proof, if the votes
+	/// are an equivocation, and a bool indicating if a vote is duplicated (see `ImportResult`).
 	///
 	/// Ignores duplicate precommits (not equivocations).
+	///
+	/// A single precommit must be for the round base or a descendant of it. An
+	/// equivocating voter counts for all blocks, so if its precommits are passed
+	/// together they can be for any block.
 	pub(crate) fn import_precommit<C: Chain<H, N>>(
 		&mut self,
 		chain: &C,
-		precommit: Precommit<H, N>,
 		signer: Id,
-		signature: Signature,
+		precommits: Vec<(Precommit<H, N>, Signature)>,
 	) -> Result<ImportResult<Id, Precommit<H, N>, Signature>, crate::Error> {
 		let mut import_result = ImportResult::default();
 
@@ -357,61 +360,72 @@ where
 		};
 		import_result.valid_voter = true;
 		let weight = info.weight();
+		let round_number = self.round_number;
 
-		let equivocation = {
-			let multiplicity = match self.precommit.add_vote(
+		// the first vote of the voter, as long as no other vote makes it an equivocation.
+		let mut single = None;
+		let mut imported = false;
+
+		for (precommit, signature) in precommits {
+			match self.precommit.add_vote(
 				signer.clone(),
 				precommit.clone(),
 				signature.clone(),
 				weight,
 			) {
-				AddVoteResult { multiplicity: Some(m), .. } => m,
-				AddVoteResult { duplicated, .. } => {
-					import_result.duplicated = duplicated;
-					return Ok(import_result)
-				},
-			};
-
-			let round_number = self.round_number;
-
-			match multiplicity {
-				VoteMultiplicity::Single(single_vote, _) => {
-					let vote = Vote::new(&info, Phase::Precommit);
-
-					self.graph.insert(
-						single_vote.target_hash.clone(),
-						single_vote.target_number,
-						vote,
-						chain,
-					)?;
-
-					let message = Message::Precommit(precommit);
-					let signed_message = SignedMessage { id: signer, signature, message };
-					self.historical_votes.push_vote(signed_message);
-
-					None
-				},
-				VoteMultiplicity::Equivocated(ref first, ref second) => {
+				AddVoteResult { multiplicity: Some(VoteMultiplicity::Single(..)), .. } =>
+					single = Some((precommit, signature)),
+				AddVoteResult {
+					multiplicity: Some(VoteMultiplicity::Equivocated(first, second)),
+					..
+				} => {
 					// mark the equivocator as such. no need to "undo" the first vote.
 					self.context.equivocated(&info, Phase::Precommit);
 
-					// Push the vote into HistoricalVotes.
-					let message = Message::Precommit(precommit);
-					let signed_message = SignedMessage { id: signer.clone(), signature, message };
-					self.historical_votes.push_vote(signed_message);
-
-					Some(Equivocation {
+					import_result.equivocation = Some(Equivocation {
 						round_number,
-						identity: signer,
+						identity: signer.clone(),
 						first: first.clone(),
 						second: second.clone(),
-					})
-				},
-			}
-		};
+					});
 
-		self.update();
-		import_result.equivocation = equivocation;
+					// Push the votes into HistoricalVotes.
+					for (precommit, signature) in
+						single.take().into_iter().chain(Some((precommit, signature)))
+					{
+						let message = Message::Precommit(precommit);
+						let signed_message =
+							SignedMessage { id: signer.clone(), signature, message };
+						self.historical_votes.push_vote(signed_message);
+					}
+
+					imported = true;
+				},
+				AddVoteResult { duplicated, .. } => import_result.duplicated |= duplicated,
+			}
+		}
+
+		if let Some((precommit, signature)) = single {
+			let vote = Vote::new(&info, Phase::Precommit);
+
+			self.graph.insert(
+				precommit.target_hash.clone(),
+				precommit.target_number,
+				vote,
+				chain,
+			)?;
+
+			let message = Message::Precommit(precommit);
+			let signed_message = SignedMessage { id: signer, signature, message };
+			self.historical_votes.push_vote(signed_message);
+
+			imported = true;
+		}
+
+		if imported {
+			self.update();
+		}
+
 		Ok(import_result)
 	}
 
@@ -741,11 +755,11 @@ mod tests {
 			Round::new(RoundParams { round_number: 1, voters: voters(), base: ("C", 4) });
 
 		round
-			.import_precommit(&chain, Precommit::new("FC", 10), "Alice", Signature("Alice"))
+			.import_precommit(&chain, "Alice", vec![(Precommit::new("FC", 10), Signature("Alice"))])
 			.unwrap();
 
 		round
-			.import_precommit(&chain, Precommit::new("ED", 10), "Bob", Signature("Bob"))
+			.import_precommit(&chain, "Bob", vec![(Precommit::new("ED", 10), Signature("Bob"))])
 			.unwrap();
 
 		assert_eq!(round.finalized, None);
@@ -768,7 +782,7 @@ mod tests {
 		}
 
 		round
-			.import_precommit(&chain, Precommit::new("EA", 7), "Eve", Signature("Eve"))
+			.import_precommit(&chain, "Eve", vec![(Precommit::new("EA", 7), Signature("Eve"))])
 			.unwrap();
 
 		assert_eq!(round.finalized, Some(("EA", 7)));
@@ -841,6 +855,48 @@ mod tests {
 	}
 
 	#[test]
+	fn finalizing_precommits_with_equivocation_on_other_fork_are_valid() {
+		let mut chain = DummyChain::new();
+		chain.push_blocks(GENESIS_HASH, &["A", "B", "C", "D", "E", "F"]);
+		chain.push_blocks("E", &["EA", "EB", "EC", "ED"]);
+		chain.push_blocks("F", &["FA", "FB", "FC"]);
+
+		let mut round =
+			Round::new(RoundParams { round_number: 1, voters: voters(), base: ("C", 4) });
+
+		for id in ["Alice", "Bob"] {
+			round.import_prevote(&chain, Prevote::new("FC", 10), id, Signature(id)).unwrap();
+		}
+
+		// Bob (7) alone is below the threshold (10), Eve equivocates on a fork that
+		// doesn't include "FC" and is counted for every block.
+		round
+			.import_precommit(&chain, "Bob", vec![(Precommit::new("FC", 10), Signature("Bob"))])
+			.unwrap();
+		round
+			.import_precommit(&chain, "Eve", vec![(Precommit::new("EA", 7), Signature("Eve-1"))])
+			.unwrap();
+		assert!(round
+			.import_precommit(&chain, "Eve", vec![(Precommit::new("EB", 8), Signature("Eve-2"))])
+			.unwrap()
+			.equivocation
+			.is_some());
+
+		let (target_hash, target_number) = round.finalized().cloned().expect("round is finalized");
+		assert_eq!((target_hash, target_number), ("FC", 10));
+
+		// the commit contains both votes of Eve, as they are the proof for her weight.
+		let precommits = round
+			.finalizing_precommits(&chain)
+			.expect("round is finalized")
+			.collect::<Vec<_>>();
+		assert_eq!(precommits.len(), 3);
+
+		let commit = crate::Commit { target_hash, target_number, precommits };
+		assert!(crate::validate_commit(&commit, &voters(), &chain).unwrap().is_valid());
+	}
+
+	#[test]
 	fn historical_votes_works() {
 		let mut chain = DummyChain::new();
 		chain.push_blocks(GENESIS_HASH, &["A", "B", "C", "D", "E", "F"]);
@@ -861,7 +917,7 @@ mod tests {
 			.unwrap();
 
 		round
-			.import_precommit(&chain, Precommit::new("EA", 7), "Eve", Signature("Eve"))
+			.import_precommit(&chain, "Eve", vec![(Precommit::new("EA", 7), Signature("Eve"))])
 			.unwrap();
 
 		round

@@ -320,8 +320,16 @@ where
 		}
 
 		for SignedPrecommit { precommit, signature, id } in commit.precommits.iter().cloned() {
+			// a valid commit can contain votes below the round base, which can't be imported.
+			if !self
+				.env
+				.is_equal_or_descendent_of(self.votes.base().0, precommit.target_hash.clone())
+			{
+				continue
+			}
+
 			let import_result =
-				self.votes.import_precommit(&*self.env, precommit, id, signature)?;
+				self.votes.import_precommit(&*self.env, id, vec![(precommit, signature)])?;
 			if let ImportResult { equivocation: Some(e), .. } = import_result {
 				self.env.precommit_equivocation(self.round_number(), e);
 			}
@@ -393,7 +401,7 @@ where
 			},
 			Message::Precommit(precommit) => {
 				let import_result =
-					self.votes.import_precommit(&*self.env, precommit, id, signature)?;
+					self.votes.import_precommit(&*self.env, id, vec![(precommit, signature)])?;
 				if let ImportResult { equivocation: Some(e), .. } = import_result {
 					self.env.precommit_equivocation(self.votes.number(), e);
 				}
