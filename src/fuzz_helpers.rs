@@ -137,6 +137,10 @@ impl Chain<Hash, BlockNumber> for FuzzChain {
 			.cloned()
 			.collect::<Vec<_>>())
 	}
+
+	fn block_number(&self, hash: Hash) -> Option<BlockNumber> {
+		(hash <= 15).then(|| Self::number(hash))
+	}
 }
 
 struct RandomnessStream<'a> {
@@ -344,7 +348,7 @@ pub fn execute_fuzzed_vote(data: &[u8]) {
 		let omit = voter_combination(voter, k, n - 1, f);
 		for &j in voters().iter().filter(|j| !omit.contains(j)) {
 			let vote = precommits[j as usize].clone();
-			round.import_precommit(&FuzzChain, vote, j, j).unwrap();
+			round.import_precommit(&FuzzChain, j, vec![(vote, j)]).unwrap();
 		}
 
 		// Start tracking completability and estimate.
@@ -354,7 +358,7 @@ pub fn execute_fuzzed_vote(data: &[u8]) {
 		// Import the remaining precommits.
 		for j in omit {
 			let vote = precommits[j as usize].clone();
-			round.import_precommit(&FuzzChain, vote, j, j).unwrap();
+			round.import_precommit(&FuzzChain, j, vec![(vote, j)]).unwrap();
 
 			let new_state = round.state();
 

@@ -21,6 +21,7 @@ use futures::{channel::mpsc::UnboundedSender, prelude::*};
 use log::{debug, trace, warn};
 
 use std::{
+	collections::BTreeMap,
 	pin::Pin,
 	sync::Arc,
 	task::{Context, Poll},
@@ -319,9 +320,26 @@ where
 			return Ok(None)
 		}
 
+		// group precommits per voter so that equivocations are detected even
+		// when one of the votes is below the round base.
+		let mut by_voter = BTreeMap::<_, Vec<_>>::new();
 		for SignedPrecommit { precommit, signature, id } in commit.precommits.iter().cloned() {
-			let import_result =
-				self.votes.import_precommit(&*self.env, precommit, id, signature)?;
+			by_voter.entry(id).or_default().push((precommit, signature));
+		}
+
+		for (id, votes) in by_voter {
+			// a single vote below the round base can't be imported, but an
+			// equivocating voter's votes must all be passed through.
+			if votes.len() == 1 {
+				if !self
+					.env
+					.is_equal_or_descendent_of(self.votes.base().0, votes[0].0.target_hash.clone())
+				{
+					continue
+				}
+			}
+
+			let import_result = self.votes.import_precommit(&*self.env, id, votes)?;
 			if let ImportResult { equivocation: Some(e), .. } = import_result {
 				self.env.precommit_equivocation(self.round_number(), e);
 			}
@@ -393,7 +411,7 @@ where
 			},
 			Message::Precommit(precommit) => {
 				let import_result =
-					self.votes.import_precommit(&*self.env, precommit, id, signature)?;
+					self.votes.import_precommit(&*self.env, id, vec![(precommit, signature)])?;
 				if let ImportResult { equivocation: Some(e), .. } = import_result {
 					self.env.precommit_equivocation(self.votes.number(), e);
 				}
