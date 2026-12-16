@@ -180,6 +180,8 @@ pub mod environment {
 			Vec<UnboundedSender<(&'static str, u32, Commit<&'static str, u32, Signature, Id>)>>,
 		>,
 		last_completed_and_concluded: Mutex<(u64, u64)>,
+		pub precommit_equivocations:
+			Mutex<Vec<Equivocation<Id, Precommit<&'static str, u32>, Signature>>>,
 	}
 
 	impl Environment {
@@ -190,6 +192,7 @@ pub mod environment {
 				network,
 				listeners: Mutex::new(Vec::new()),
 				last_completed_and_concluded: Mutex::new((0, 0)),
+				precommit_equivocations: Mutex::new(Vec::new()),
 			}
 		}
 
@@ -354,10 +357,10 @@ pub mod environment {
 
 		fn precommit_equivocation(
 			&self,
-			round: u64,
+			_round: u64,
 			equivocation: Equivocation<Id, Precommit<&'static str, u32>, Signature>,
 		) {
-			panic!("Encountered equivocation in round {}: {:?}", round, equivocation);
+			self.precommit_equivocations.lock().push(equivocation);
 		}
 	}
 

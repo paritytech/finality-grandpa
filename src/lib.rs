@@ -467,13 +467,20 @@ where
 		return Ok(validation_result)
 	}
 
-	// filter any precommits by voters that are not part of the set
+	// filter any precommits by voters that are not part of the set, and
+	// precommits whose target_number doesn't match their target_hash.
 	let valid_precommits = commit
 		.precommits
 		.iter()
 		.filter(|signed| {
 			if !voters.contains(&signed.id) {
 				validation_result.num_invalid_voters += 1;
+				return false
+			}
+
+			if chain.block_number(signed.precommit.target_hash.clone()) !=
+				Some(signed.precommit.target_number)
+			{
 				return false
 			}
 
@@ -508,7 +515,7 @@ where
 	let mut precommits = BTreeMap::<_, Vec<_>>::new();
 	for SignedPrecommit { precommit, id, signature } in &valid_precommits {
 		let votes = precommits.entry(id).or_default();
-		if votes.iter().any(|(p, s)| p == precommit && s == signature) {
+		if votes.iter().any(|(p, _)| p == precommit) {
 			validation_result.num_duplicated_precommits += 1;
 		} else if votes.len() < 2 {
 			votes.push((precommit.clone(), signature.clone()));
