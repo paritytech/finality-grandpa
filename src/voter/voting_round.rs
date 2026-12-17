@@ -21,7 +21,6 @@ use futures::{channel::mpsc::UnboundedSender, prelude::*};
 use log::{debug, trace, warn};
 
 use std::{
-	collections::BTreeMap,
 	pin::Pin,
 	sync::Arc,
 	task::{Context, Poll},
@@ -320,26 +319,8 @@ where
 			return Ok(None)
 		}
 
-		// group precommits per voter so that equivocations are detected even
-		// when one of the votes is below the round base.
-		let mut by_voter = BTreeMap::<_, Vec<_>>::new();
 		for SignedPrecommit { precommit, signature, id } in commit.precommits.iter().cloned() {
-			by_voter.entry(id).or_default().push((precommit, signature));
-		}
-
-		for (id, votes) in by_voter {
-			// a single vote below the round base can't be imported, but an
-			// equivocating voter's votes must all be passed through.
-			if votes.len() == 1 {
-				if !self
-					.env
-					.is_equal_or_descendent_of(self.votes.base().0, votes[0].0.target_hash.clone())
-				{
-					continue
-				}
-			}
-
-			let import_result = self.votes.import_precommit(&*self.env, id, votes)?;
+			let import_result = self.votes.import_precommit(&*self.env, precommit, id, signature);
 			if let ImportResult { equivocation: Some(e), .. } = import_result {
 				self.env.precommit_equivocation(self.round_number(), e);
 			}
@@ -383,35 +364,19 @@ where
 	}
 
 	/// Handle a vote manually.
-	pub(super) fn handle_vote(
-		&mut self,
-		vote: SignedMessage<H, N, E::Signature, E::Id>,
-	) -> Result<(), E::Error> {
+	pub(super) fn handle_vote(&mut self, vote: SignedMessage<H, N, E::Signature, E::Id>) {
 		let SignedMessage { message, signature, id } = vote;
-		if !self
-			.env
-			.is_equal_or_descendent_of(self.votes.base().0, message.target().0.clone())
-		{
-			trace!(
-				target: LOG_TARGET,
-				"Ignoring message targeting {:?} lower than round base {:?}",
-				message.target(),
-				self.votes.base(),
-			);
-			return Ok(())
-		}
 
 		match message {
 			Message::Prevote(prevote) => {
-				let import_result =
-					self.votes.import_prevote(&*self.env, prevote, id, signature)?;
+				let import_result = self.votes.import_prevote(&*self.env, prevote, id, signature);
 				if let ImportResult { equivocation: Some(e), .. } = import_result {
 					self.env.prevote_equivocation(self.votes.number(), e);
 				}
 			},
 			Message::Precommit(precommit) => {
 				let import_result =
-					self.votes.import_precommit(&*self.env, id, vec![(precommit, signature)])?;
+					self.votes.import_precommit(&*self.env, precommit, id, signature);
 				if let ImportResult { equivocation: Some(e), .. } = import_result {
 					self.env.precommit_equivocation(self.votes.number(), e);
 				}
@@ -420,13 +385,25 @@ where
 				let primary_id = self.votes.primary_voter().0.clone();
 				// note that id here refers to the party which has cast the vote
 				// and not the id of the party which has received the vote message.
-				if id == primary_id {
+				if id != primary_id {
+					return
+				}
+
+				if self
+					.env
+					.is_equal_or_descendent_of(self.votes.base().0, primary.target_hash.clone())
+				{
 					self.primary_block = Some((primary.target_hash, primary.target_number));
+				} else {
+					trace!(
+						target: LOG_TARGET,
+						"Ignoring primary proposal {:?} lower than round base {:?}",
+						(primary.target_hash, primary.target_number),
+						self.votes.base(),
+					);
 				}
 			},
 		}
-
-		Ok(())
 	}
 
 	fn log_participation(&self, log_level: log::Level) {
@@ -467,7 +444,7 @@ where
 		while let Poll::Ready(Some(incoming)) = Stream::poll_next(Pin::new(&mut self.incoming), cx)
 		{
 			trace!(target: LOG_TARGET, "Round {}: Got incoming message", self.round_number());
-			self.handle_vote(incoming?)?;
+			self.handle_vote(incoming?);
 		}
 
 		Ok(())
