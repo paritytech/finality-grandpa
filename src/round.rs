@@ -608,7 +608,7 @@ where
 				// could have commit-supermajority.
 				self.graph
 					.find_ghost(Some((b_hash, b_num)), possible_to_precommit)
-					.map_or(true, |x| x == (g_hash, g_num))
+					.is_none_or(|x| x == (g_hash, g_num))
 			}
 		})
 	}
@@ -918,7 +918,7 @@ mod tests {
 
 	struct CountingChain {
 		inner: DummyChain,
-		ancestry_calls: std::cell::Cell<usize>,
+		ancestry_calls: core::cell::Cell<usize>,
 	}
 
 	impl Chain<&'static str, u32> for CountingChain {

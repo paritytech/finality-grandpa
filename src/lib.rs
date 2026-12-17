@@ -475,13 +475,8 @@ where
 				return false
 			}
 
-			if chain.block_number(signed.precommit.target_hash.clone()) !=
+			chain.block_number(signed.precommit.target_hash.clone()) ==
 				Some(signed.precommit.target_number)
-			{
-				return false
-			}
-
-			true
 		})
 		.collect::<Vec<_>>();
 

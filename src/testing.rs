@@ -210,7 +210,8 @@ pub mod environment {
 		/// Stream of finalized blocks.
 		pub fn finalized_stream(
 			&self,
-		) -> UnboundedReceiver<(&'static str, u32, Commit<&'static str, u32, Signature, Id>)> {
+		) -> UnboundedReceiver<(&'static str, u32, Commit<&'static str, u32, Signature, Id>)>
+		{
 			let (tx, rx) = mpsc::unbounded();
 			self.listeners.lock().push(tx);
 			rx

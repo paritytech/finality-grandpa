@@ -78,7 +78,7 @@ where
 		//   - if we skipped forward we may never complete this round and we don't need
 		//     to keep it forever.
 		self.round_committer.is_none() &&
-			self.inner.round_state().estimate.map_or(true, |x| x.1 <= self.finalized_number)
+			self.inner.round_state().estimate.is_none_or(|x| x.1 <= self.finalized_number)
 	}
 
 	fn update_finalized(&mut self, new_finalized: N) {

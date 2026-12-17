@@ -1338,7 +1338,8 @@ mod tests {
 							_ => false,
 						});
 						let votes = vec![prevote, precommit].into_iter().map(Result::Ok);
-						futures::stream::iter(votes).forward(round_sink).map(|_| stream) // send our prevote
+						futures::stream::iter(votes).forward(round_sink).map(|_| stream)
+						// send our prevote
 					})
 					.then(|stream| {
 						stream

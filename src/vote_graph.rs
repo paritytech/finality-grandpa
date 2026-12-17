@@ -234,13 +234,8 @@ where
 						return Some((hash, number))
 					}
 					// Not enough weight, check the parent block.
-					match node.ancestors.first() {
-						None => return None,
-						Some(a) => {
-							hash = a.clone();
-							number = node.number - N::one();
-						},
-					}
+					hash = node.ancestors.first()?.clone();
+					number = node.number - N::one();
 				},
 				Some(children) => {
 					// If there are no vote-nodes below the block in the graph,
@@ -264,13 +259,9 @@ where
 					let child = children.last().expect("children not empty; qed");
 					let entry = self.entries.get(child).expect("all children in graph; qed");
 					let offset = (entry.number - number).as_();
-					match entry.ancestors.get(offset) {
-						None => return None, // Reached base without sufficient weight.
-						Some(parent) => {
-							hash = parent.clone();
-							number = number - N::one();
-						},
-					}
+					// `None` if we reached the base without sufficient weight.
+					hash = entry.ancestors.get(offset)?.clone();
+					number = number - N::one();
 				},
 			}
 		}
