@@ -16,7 +16,7 @@
 
 use crate::{
 	round::{Round, RoundParams},
-	vote_graph::VoteGraph,
+	vote_graph::{InsertResult, VoteGraph},
 	voter_set::VoterSet,
 	Chain, Error, Precommit, Prevote,
 };
@@ -445,8 +445,10 @@ pub fn execute_fuzzed_graph(data: &[u8]) {
 			Some(b) => b,
 		};
 
-		let ancestry = graph.ancestry(target_hash, &FuzzChain).unwrap();
-		graph.insert(target_hash, target_number, new_prevote(), ancestry);
+		assert_eq!(
+			graph.insert(target_hash, target_number, new_prevote(), &FuzzChain),
+			InsertResult::Added
+		);
 
 		let new_prevote_ghost = graph.find_ghost(prevote_ghost, |v| v.prevote >= T);
 		if let Some(old_ghost) = prevote_ghost {
@@ -483,8 +485,10 @@ pub fn execute_fuzzed_graph(data: &[u8]) {
 		};
 
 		// Add the precommit vote to the graph.
-		let ancestry = graph.ancestry(target_hash, &FuzzChain).unwrap();
-		graph.insert(target_hash, target_number, new_precommit(), ancestry);
+		assert_eq!(
+			graph.insert(target_hash, target_number, new_precommit(), &FuzzChain),
+			InsertResult::Added
+		);
 
 		// The already calculated prevote ghost should not change as a result of
 		// adding precommit weights.

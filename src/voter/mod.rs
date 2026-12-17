@@ -1028,22 +1028,15 @@ where
 		}
 	}
 
-	// all votes must be for the base of the catch up or a descendant of it.
-	let targets = catch_up
-		.prevotes
-		.iter()
-		.map(|signed| &signed.prevote.target_hash)
-		.chain(catch_up.precommits.iter().map(|signed| &signed.precommit.target_hash));
-	for target in targets {
-		if !env.is_equal_or_descendent_of(catch_up.base_hash.clone(), target.clone()) {
-			trace!(
-				target: LOG_TARGET,
-				"Ignoring invalid catch up, vote for {:?} is not a descendant of the base",
-				target,
-			);
+	// the base is not signed, so its number must be checked.
+	if env.block_number(catch_up.base_hash.clone()) != Some(catch_up.base_number) {
+		trace!(
+			target: LOG_TARGET,
+			"Ignoring invalid catch up, base {:?} has a wrong block number",
+			(&catch_up.base_hash, catch_up.base_number),
+		);
 
-			return None
-		}
+		return None
 	}
 
 	let mut round = crate::round::Round::new(crate::round::RoundParams {
@@ -1700,6 +1693,84 @@ mod tests {
 		);
 		assert_eq!(round.prevote_ids().count(), 6);
 		assert_eq!(round.precommit_ids().count(), 6);
+	}
+
+	// a completed round in which voter 3 equivocates with a vote below the round base "B",
+	// and a catch up built from its historical votes.
+	fn round_with_equivocation_below_base(
+		env: &Environment,
+		voters: &VoterSet<Id>,
+	) -> CatchUp<&'static str, u32, Signature, Id> {
+		env.with_chain(|chain| chain.push_blocks(GENESIS_HASH, &["A", "B", "C"]));
+		let block = |hash| (hash, env.with_chain(|chain| chain.number(hash)));
+
+		let mut round = crate::round::Round::new(crate::round::RoundParams {
+			round_number: 1,
+			voters: voters.clone(),
+			base: block("B"),
+		});
+
+		for (hash, id) in [("A", Id(3)), ("C", Id(1)), ("C", Id(2)), ("C", Id(3)), ("C", Id(5))] {
+			let (target_hash, target_number) = block(hash);
+			round.import_prevote(env, Prevote { target_hash, target_number }, id, Signature(id.0));
+			round.import_precommit(
+				env,
+				Precommit { target_hash, target_number },
+				id,
+				Signature(id.0),
+			);
+		}
+		assert!(round.completable());
+
+		let mut prevotes = Vec::new();
+		let mut precommits = Vec::new();
+		for SignedMessage { message, signature, id } in
+			round.historical_votes().seen().iter().cloned()
+		{
+			match message {
+				Message::Prevote(prevote) =>
+					prevotes.push(crate::SignedPrevote { prevote, signature, id }),
+				Message::Precommit(precommit) =>
+					precommits.push(SignedPrecommit { precommit, signature, id }),
+				Message::PrimaryPropose(_) => {},
+			}
+		}
+
+		let (base_hash, base_number) = round.base();
+		CatchUp { round_number: 1, prevotes, precommits, base_hash, base_number }
+	}
+
+	#[test]
+	fn validate_catch_up_accepts_votes_below_base_of_equivocator() {
+		let voters = VoterSet::new([Id(1), Id(2), Id(3), Id(5)].iter().map(|id| (*id, 1)))
+			.expect("nonempty");
+		let (network, _routing_task) = testing::environment::make_network();
+		let env = Environment::new(network, Id(5));
+
+		let catch_up = round_with_equivocation_below_base(&env, &voters);
+		assert!(catch_up
+			.precommits
+			.iter()
+			.any(|signed| signed.id == Id(3) && signed.precommit.target_hash == "A"));
+
+		assert!(validate_catch_up(catch_up, &env, &voters, 0).is_some());
+	}
+
+	#[test]
+	fn validate_catch_up_rejects_wrong_base_number() {
+		let voters = VoterSet::new([Id(1), Id(2), Id(3), Id(5)].iter().map(|id| (*id, 1)))
+			.expect("nonempty");
+		let (network, _routing_task) = testing::environment::make_network();
+		let env = Environment::new(network, Id(5));
+
+		let mut catch_up = round_with_equivocation_below_base(&env, &voters);
+		catch_up.prevotes.retain(|signed| signed.prevote.target_hash != "A");
+		catch_up.precommits.retain(|signed| signed.precommit.target_hash != "A");
+		assert!(validate_catch_up(catch_up.clone(), &env, &voters, 0).is_some());
+
+		// "B" is block 3.
+		let catch_up = CatchUp { base_number: 1000, ..catch_up };
+		assert!(validate_catch_up(catch_up, &env, &voters, 0).is_none());
 	}
 
 	#[test]

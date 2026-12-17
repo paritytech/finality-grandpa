@@ -25,6 +25,16 @@ use crate::std::{
 
 use super::{BlockNumberOps, Chain};
 
+/// The result of [`VoteGraph::insert`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum InsertResult {
+	/// The vote was added to the graph.
+	Added,
+	/// The block is not the base or a descendant of it, the graph is unchanged.
+	NoDescendant,
+}
+
 #[cfg_attr(any(feature = "std", test), derive(Debug))]
 struct Entry<H, N, V> {
 	number: N,
@@ -115,7 +125,8 @@ where
 	///
 	/// Provide an ancestry proof from the old base to the new. The proof
 	/// should be in reverse order from the old base's parent.
-	pub fn adjust_base(&mut self, ancestry_proof: &[H]) {
+	#[cfg(test)]
+	pub(crate) fn adjust_base(&mut self, ancestry_proof: &[H]) {
 		let new_hash = match ancestry_proof.last() {
 			None => return, // empty -- nothing to do.
 			Some(h) => h,
@@ -157,29 +168,25 @@ where
 		self.base_number = new_number;
 	}
 
-	/// Returns the ancestry of `hash` up to, but not including, the base of the graph, as
-	/// required by [`Self::insert`].
-	///
-	/// Returns `None` if `hash` is not the base or a descendant of it.
-	pub fn ancestry<C: Chain<H, N>>(&self, hash: H, chain: &C) -> Option<Vec<H>> {
-		if hash == self.base {
-			return Some(Vec::new())
-		}
-
-		chain.ancestry(self.base.clone(), hash).ok()
-	}
-
 	/// Insert a vote with given value into the graph at given hash and number.
 	///
-	/// `ancestry` is the ancestry of `hash` up to, but not including, the base of the graph,
-	/// see [`Self::ancestry`].
-	pub fn insert<W>(&mut self, hash: H, number: N, vote: W, ancestry: Vec<H>)
+	/// Returns [`InsertResult::NoDescendant`], without changing the graph, if `hash` is not the
+	/// base or a descendant of it. `number` must be the block number of `hash`.
+	pub fn insert<C: Chain<H, N>, W>(
+		&mut self,
+		hash: H,
+		number: N,
+		vote: W,
+		chain: &C,
+	) -> InsertResult
 	where
 		V: for<'a> AddAssign<&'a W>,
 	{
 		if let Some(containing) = self.find_containing_nodes(hash.clone(), number) {
 			if containing.is_empty() {
-				self.append(hash.clone(), number, ancestry);
+				if self.append(hash.clone(), number, chain) == InsertResult::NoDescendant {
+					return InsertResult::NoDescendant
+				}
 			} else {
 				self.introduce_branch(containing, hash.clone(), number);
 			}
@@ -203,6 +210,8 @@ where
 				None => break,
 			}
 		}
+
+		InsertResult::Added
 	}
 
 	/// Find the block with the highest block number in the chain with the given head
@@ -560,7 +569,16 @@ where
 
 	// append a vote-node onto the chain-tree. This should only be called if
 	// no node in the tree keeps the target anyway.
-	fn append(&mut self, hash: H, number: N, mut ancestry: Vec<H>) {
+	fn append<C: Chain<H, N>>(&mut self, hash: H, number: N, chain: &C) -> InsertResult {
+		// a block that is not above the base can't be a descendant of it.
+		if number <= self.base_number {
+			return InsertResult::NoDescendant
+		}
+
+		let mut ancestry = match chain.ancestry(self.base.clone(), hash.clone()) {
+			Ok(ancestry) => ancestry,
+			Err(_) => return InsertResult::NoDescendant,
+		};
 		ancestry.push(self.base.clone()); // ancestry doesn't include base.
 
 		let mut ancestor_index = None;
@@ -572,8 +590,10 @@ where
 			}
 		}
 
-		let ancestor_index =
-			ancestor_index.expect("base is kept and the ancestry ends at the base; qed");
+		let ancestor_index = ancestor_index.expect(
+			"base is kept; \
+			chain returns ancestry only if the block is a descendent of base; qed",
+		);
 
 		let ancestor_hash = ancestry[ancestor_index].clone();
 		ancestry.truncate(ancestor_index + 1);
@@ -590,6 +610,8 @@ where
 
 		self.heads.remove(&ancestor_hash);
 		self.heads.insert(hash);
+
+		InsertResult::Added
 	}
 }
 
@@ -607,9 +629,9 @@ mod tests {
 		chain.push_blocks("C", &["D1", "E1", "F1"]);
 		chain.push_blocks("C", &["D2", "E2", "F2"]);
 
-		tracker.insert("A", 2, 100, tracker.ancestry("A", &chain).unwrap());
-		tracker.insert("E1", 6, 100, tracker.ancestry("E1", &chain).unwrap());
-		tracker.insert("F2", 7, 100, tracker.ancestry("F2", &chain).unwrap());
+		assert_eq!(tracker.insert("A", 2, 100, &chain), InsertResult::Added);
+		assert_eq!(tracker.insert("E1", 6, 100, &chain), InsertResult::Added);
+		assert_eq!(tracker.insert("F2", 7, 100, &chain), InsertResult::Added);
 
 		assert!(tracker.heads.contains("E1"));
 		assert!(tracker.heads.contains("F2"));
@@ -638,13 +660,13 @@ mod tests {
 		chain.push_blocks("C", &["D1", "E1", "F1"]);
 		chain.push_blocks("C", &["D2", "E2", "F2"]);
 
-		tracker1.insert("C", 4, 100, tracker1.ancestry("C", &chain).unwrap());
-		tracker1.insert("E1", 6, 100, tracker1.ancestry("E1", &chain).unwrap());
-		tracker1.insert("F2", 7, 100, tracker1.ancestry("F2", &chain).unwrap());
+		assert_eq!(tracker1.insert("C", 4, 100, &chain), InsertResult::Added);
+		assert_eq!(tracker1.insert("E1", 6, 100, &chain), InsertResult::Added);
+		assert_eq!(tracker1.insert("F2", 7, 100, &chain), InsertResult::Added);
 
-		tracker2.insert("E1", 6, 100, tracker2.ancestry("E1", &chain).unwrap());
-		tracker2.insert("F2", 7, 100, tracker2.ancestry("F2", &chain).unwrap());
-		tracker2.insert("C", 4, 100, tracker2.ancestry("C", &chain).unwrap());
+		assert_eq!(tracker2.insert("E1", 6, 100, &chain), InsertResult::Added);
+		assert_eq!(tracker2.insert("F2", 7, 100, &chain), InsertResult::Added);
+		assert_eq!(tracker2.insert("C", 4, 100, &chain), InsertResult::Added);
 
 		for tracker in &[&tracker1, &tracker2] {
 			assert!(tracker.heads.contains("E1"));
@@ -676,10 +698,10 @@ mod tests {
 		chain.push_blocks("C", &["D1", "E1", "F1"]);
 		chain.push_blocks("C", &["D2", "E2", "F2"]);
 
-		tracker.insert("B", 3, 0, tracker.ancestry("B", &chain).unwrap());
-		tracker.insert("C", 4, 100, tracker.ancestry("C", &chain).unwrap());
-		tracker.insert("E1", 6, 100, tracker.ancestry("E1", &chain).unwrap());
-		tracker.insert("F2", 7, 100, tracker.ancestry("F2", &chain).unwrap());
+		assert_eq!(tracker.insert("B", 3, 0, &chain), InsertResult::Added);
+		assert_eq!(tracker.insert("C", 4, 100, &chain), InsertResult::Added);
+		assert_eq!(tracker.insert("E1", 6, 100, &chain), InsertResult::Added);
+		assert_eq!(tracker.insert("F2", 7, 100, &chain), InsertResult::Added);
 
 		assert_eq!(tracker.find_ghost(None, |&x| x >= 250), Some(("C", 4)));
 		assert_eq!(tracker.find_ghost(Some(("C", 4)), |&x| x >= 250), Some(("C", 4)));
@@ -695,9 +717,9 @@ mod tests {
 		chain.push_blocks("F", &["G1", "H1", "I1"]);
 		chain.push_blocks("F", &["G2", "H2", "I2"]);
 
-		tracker.insert("B", 3, 0, tracker.ancestry("B", &chain).unwrap());
-		tracker.insert("G1", 8, 100, tracker.ancestry("G1", &chain).unwrap());
-		tracker.insert("H2", 9, 150, tracker.ancestry("H2", &chain).unwrap());
+		assert_eq!(tracker.insert("B", 3, 0, &chain), InsertResult::Added);
+		assert_eq!(tracker.insert("G1", 8, 100, &chain), InsertResult::Added);
+		assert_eq!(tracker.insert("H2", 9, 150, &chain), InsertResult::Added);
 
 		assert_eq!(tracker.find_ghost(None, |&x| x >= 250), Some(("F", 7)));
 		assert_eq!(tracker.find_ghost(Some(("F", 7)), |&x| x >= 250), Some(("F", 7)));
@@ -714,15 +736,15 @@ mod tests {
 		chain.push_blocks("E", &["EA", "EB", "EC", "ED"]);
 		chain.push_blocks("F", &["FA", "FB", "FC"]);
 
-		tracker.insert("FC", 10, 5, tracker.ancestry("FC", &chain).unwrap());
-		tracker.insert("ED", 10, 7, tracker.ancestry("ED", &chain).unwrap());
+		assert_eq!(tracker.insert("FC", 10, 5, &chain), InsertResult::Added);
+		assert_eq!(tracker.insert("ED", 10, 7, &chain), InsertResult::Added);
 
 		assert_eq!(tracker.find_ghost(None, |&x| x >= 10), Some(("E", 6)));
 
 		assert_eq!(tracker.entries.get(GENESIS_HASH).unwrap().descendents, vec!["FC", "ED"]);
 
 		// introduce a branch in the middle.
-		tracker.insert("E", 6, 3, tracker.ancestry("E", &chain).unwrap());
+		assert_eq!(tracker.insert("E", 6, 3, &chain), InsertResult::Added);
 
 		assert_eq!(tracker.entries.get(GENESIS_HASH).unwrap().descendents, vec!["E"]);
 		let descendents = &tracker.entries.get("E").unwrap().descendents;
@@ -744,9 +766,9 @@ mod tests {
 		chain.push_blocks("C", &["D1", "E1", "F1", "G1", "H1", "I1"]);
 		chain.push_blocks("C", &["D2", "E2", "F2", "G2", "H2", "I2"]);
 
-		tracker.insert("B", 3, 10, tracker.ancestry("B", &chain).unwrap());
-		tracker.insert("F1", 7, 5, tracker.ancestry("F1", &chain).unwrap());
-		tracker.insert("G2", 8, 5, tracker.ancestry("G2", &chain).unwrap());
+		assert_eq!(tracker.insert("B", 3, 10, &chain), InsertResult::Added);
+		assert_eq!(tracker.insert("F1", 7, 5, &chain), InsertResult::Added);
+		assert_eq!(tracker.insert("G2", 8, 5, &chain), InsertResult::Added);
 
 		let test_cases = &["D1", "D2", "E1", "E2", "F1", "F2", "G2"];
 
@@ -765,9 +787,9 @@ mod tests {
 		chain.push_blocks("D", &["E1", "F1", "G1", "H1", "I1"]);
 		chain.push_blocks("D", &["E2", "F2", "G2", "H2", "I2"]);
 
-		tracker.insert("B", 3, 10, tracker.ancestry("B", &chain).unwrap());
-		tracker.insert("F1", 7, 5, tracker.ancestry("F1", &chain).unwrap());
-		tracker.insert("G2", 8, 5, tracker.ancestry("G2", &chain).unwrap());
+		assert_eq!(tracker.insert("B", 3, 10, &chain), InsertResult::Added);
+		assert_eq!(tracker.insert("F1", 7, 5, &chain), InsertResult::Added);
+		assert_eq!(tracker.insert("G2", 8, 5, &chain), InsertResult::Added);
 
 		assert_eq!(tracker.find_ancestor("G2", 8, |&x| x > 5).unwrap(), ("D", 5));
 		let test_cases = &["E1", "E2", "F1", "F2", "G2"];
@@ -787,10 +809,10 @@ mod tests {
 		chain.push_blocks("C", &["D1", "E1", "F1", "G1", "H1", "I1"]);
 		chain.push_blocks("C", &["D2", "E2", "F2"]);
 
-		tracker.insert("C", 4, 10, tracker.ancestry("C", &chain).unwrap());
-		tracker.insert("F1", 7, 5, tracker.ancestry("F1", &chain).unwrap());
-		tracker.insert("F2", 7, 5, tracker.ancestry("F2", &chain).unwrap());
-		tracker.insert("I1", 10, 1, tracker.ancestry("I1", &chain).unwrap());
+		assert_eq!(tracker.insert("C", 4, 10, &chain), InsertResult::Added);
+		assert_eq!(tracker.insert("F1", 7, 5, &chain), InsertResult::Added);
+		assert_eq!(tracker.insert("F2", 7, 5, &chain), InsertResult::Added);
+		assert_eq!(tracker.insert("I1", 10, 1, &chain), InsertResult::Added);
 
 		let test_cases = &["C", "D1", "D2", "E1", "E2", "F1", "F2", "I1"];
 
@@ -809,8 +831,8 @@ mod tests {
 		chain.push_blocks("E", &["EA", "EB", "EC", "ED"]);
 		chain.push_blocks("F", &["FA", "FB", "FC"]);
 
-		tracker.insert("FC", 10, 5, tracker.ancestry("FC", &chain).unwrap());
-		tracker.insert("ED", 10, 7, tracker.ancestry("ED", &chain).unwrap());
+		assert_eq!(tracker.insert("FC", 10, 5, &chain), InsertResult::Added);
+		assert_eq!(tracker.insert("ED", 10, 7, &chain), InsertResult::Added);
 
 		assert_eq!(tracker.base(), ("E", 6));
 
@@ -825,7 +847,7 @@ mod tests {
 
 		assert_eq!(tracker.entries.get(GENESIS_HASH).unwrap().cumulative_vote, 12);
 
-		tracker.insert("5", 5, 3, tracker.ancestry("5", &chain).unwrap());
+		assert_eq!(tracker.insert("5", 5, 3, &chain), InsertResult::Added);
 
 		assert_eq!(tracker.entries.get(GENESIS_HASH).unwrap().cumulative_vote, 15);
 	}
@@ -843,10 +865,10 @@ mod tests {
 		chain.push_blocks("B", &["B2"]);
 
 		// Inserting the Bs first used to exhibit incorrect behaviour.
-		tracker.insert("B1", 2, 1, tracker.ancestry("B1", &chain).unwrap());
-		tracker.insert("B2", 2, 1, tracker.ancestry("B2", &chain).unwrap());
-		tracker.insert("A1", 2, 1, tracker.ancestry("A1", &chain).unwrap());
-		tracker.insert("A2", 2, 1, tracker.ancestry("A2", &chain).unwrap());
+		assert_eq!(tracker.insert("B1", 2, 1, &chain), InsertResult::Added);
+		assert_eq!(tracker.insert("B2", 2, 1, &chain), InsertResult::Added);
+		assert_eq!(tracker.insert("A1", 2, 1, &chain), InsertResult::Added);
+		assert_eq!(tracker.insert("A2", 2, 1, &chain), InsertResult::Added);
 
 		let actual = tracker.find_ancestor("A", 1, |x| x >= &2).unwrap();
 		// `actual` used to (incorrectly) be (genesis, 0)

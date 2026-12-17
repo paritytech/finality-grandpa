@@ -28,7 +28,7 @@ use crate::{
 		fmt,
 		vec::Vec,
 	},
-	vote_graph::VoteGraph,
+	vote_graph::{InsertResult, VoteGraph},
 	voter_set::{VoterInfo, VoterSet},
 	weights::{VoteWeight, VoterWeight},
 };
@@ -77,9 +77,9 @@ struct VoteTracker<Id: Ord + Eq, Vote, Signature> {
 }
 
 /// Result of adding a vote.
-enum AddVoteResult<Vote, Signature, Ancestry> {
+enum AddVoteResult<Vote, Signature> {
 	/// The first vote of the voter, it is for the round base or a descendant of it.
-	Single(Ancestry),
+	Single,
 	/// The first vote of the voter, it is not for the round base or a descendant of it.
 	Tracked,
 	/// The vote makes the voter an equivocator. `first_counted` is `false` if the first vote
@@ -98,31 +98,30 @@ impl<Id: Ord + Eq + Clone, Vote: Clone + Eq, Signature: Clone + Eq>
 		VoteTracker { votes: BTreeMap::new(), current_weight: VoteWeight(0) }
 	}
 
-	// track a vote. `ancestry` is the ancestry of the vote's target up to the round base, or
-	// `None` if the target is not the round base or a descendant of it.
+	// track a vote. `insert_into_graph` inserts the vote into the vote graph, which counts it for
+	// its target and all ancestors of it. it is only called for the first vote of a voter.
 	//
-	// the first vote of a voter only counts if it has an ancestry, otherwise it is only
-	// tracked. a second, different vote makes the voter an equivocator, who counts for all
-	// blocks. further votes are ignored.
+	// a first vote whose target is not the round base or a descendant of it is only tracked. a second, different vote makes the
+	// voter an equivocator, who counts for all blocks. further votes are ignored.
 	//
 	// since this struct doesn't track the round-number of votes, that must be set
 	// by the caller.
-	fn add_vote<Ancestry>(
+	fn add_vote(
 		&mut self,
 		id: Id,
 		vote: Vote,
 		signature: Signature,
 		weight: VoterWeight,
-		ancestry: Option<Ancestry>,
-	) -> AddVoteResult<Vote, Signature, Ancestry> {
+		insert_into_graph: impl FnOnce() -> InsertResult,
+	) -> AddVoteResult<Vote, Signature> {
 		match self.votes.entry(id) {
-			Entry::Vacant(vacant) => match ancestry {
-				Some(ancestry) => {
+			Entry::Vacant(vacant) => match insert_into_graph() {
+				InsertResult::Added => {
 					self.current_weight = self.current_weight + weight;
 					vacant.insert(VoteMultiplicity::Single(vote, signature));
-					AddVoteResult::Single(ancestry)
+					AddVoteResult::Single
 				},
-				None => {
+				InsertResult::NoDescendant => {
 					vacant.insert(VoteMultiplicity::Tracked(vote, signature));
 					AddVoteResult::Tracked
 				},
@@ -306,22 +305,16 @@ where
 			return import_result
 		}
 
-		let ancestry = self.graph.ancestry(prevote.target_hash.clone(), chain);
+		let (target_hash, target_number) = (prevote.target_hash.clone(), prevote.target_number);
+		let vote = Vote::new(&info, Phase::Prevote);
 		match self.prevote.add_vote(
 			signer.clone(),
 			prevote.clone(),
 			signature.clone(),
 			info.weight(),
-			ancestry,
+			|| self.graph.insert(target_hash, target_number, vote, chain),
 		) {
-			AddVoteResult::Single(ancestry) => {
-				self.graph.insert(
-					prevote.target_hash.clone(),
-					prevote.target_number,
-					Vote::new(&info, Phase::Prevote),
-					ancestry,
-				);
-
+			AddVoteResult::Single => {
 				let message = Message::Prevote(prevote);
 				self.historical_votes
 					.push_vote(SignedMessage { id: signer, signature, message });
@@ -383,22 +376,16 @@ where
 			return import_result
 		}
 
-		let ancestry = self.graph.ancestry(precommit.target_hash.clone(), chain);
+		let (target_hash, target_number) = (precommit.target_hash.clone(), precommit.target_number);
+		let vote = Vote::new(&info, Phase::Precommit);
 		match self.precommit.add_vote(
 			signer.clone(),
 			precommit.clone(),
 			signature.clone(),
 			info.weight(),
-			ancestry,
+			|| self.graph.insert(target_hash, target_number, vote, chain),
 		) {
-			AddVoteResult::Single(ancestry) => {
-				self.graph.insert(
-					precommit.target_hash.clone(),
-					precommit.target_number,
-					Vote::new(&info, Phase::Precommit),
-					ancestry,
-				);
-
+			AddVoteResult::Single => {
 				let message = Message::Precommit(precommit);
 				self.historical_votes
 					.push_vote(SignedMessage { id: signer, signature, message });
@@ -927,6 +914,53 @@ mod tests {
 		assert_eq!(round.prevote_participation(), (VoteWeight(3), 1));
 		assert_eq!(round.precommit_participation(), (VoteWeight(3), 1));
 		assert_eq!(round.historical_votes().seen().len(), 4);
+	}
+
+	struct CountingChain {
+		inner: DummyChain,
+		ancestry_calls: std::cell::Cell<usize>,
+	}
+
+	impl Chain<&'static str, u32> for CountingChain {
+		fn ancestry(
+			&self,
+			base: &'static str,
+			block: &'static str,
+		) -> Result<Vec<&'static str>, crate::Error> {
+			self.ancestry_calls.set(self.ancestry_calls.get() + 1);
+			self.inner.ancestry(base, block)
+		}
+
+		fn block_number(&self, hash: &'static str) -> Option<u32> {
+			self.inner.block_number(hash)
+		}
+	}
+
+	#[test]
+	fn ancestry_is_only_fetched_for_new_blocks() {
+		let mut inner = DummyChain::new();
+		inner.push_blocks(GENESIS_HASH, &["A", "B", "C", "D", "E", "F"]);
+		inner.push_blocks("E", &["EA", "EB", "EC", "ED"]);
+		inner.push_blocks("F", &["FA", "FB", "FC"]);
+		let chain = CountingChain { inner, ancestry_calls: Default::default() };
+
+		let mut round =
+			Round::new(RoundParams { round_number: 1, voters: voters(), base: ("C", 4) });
+
+		// votes for the base or blocks not above it don't need the chain.
+		round.import_prevote(&chain, Prevote::new("A", 2), "Eve", Signature("Eve"));
+		round.import_prevote(&chain, Prevote::new("C", 4), "Bob", Signature("Bob"));
+		assert_eq!(chain.ancestry_calls.get(), 0);
+
+		// only a new block needs its ancestry.
+		round.import_prevote(&chain, Prevote::new("FC", 10), "Alice", Signature("Alice"));
+		assert_eq!(chain.ancestry_calls.get(), 1);
+
+		// duplicates, equivocations and votes for blocks in the graph don't need it.
+		round.import_prevote(&chain, Prevote::new("FC", 10), "Alice", Signature("Alice"));
+		round.import_prevote(&chain, Prevote::new("ED", 10), "Eve", Signature("Eve-2"));
+		round.import_precommit(&chain, Precommit::new("FC", 10), "Alice", Signature("Alice"));
+		assert_eq!(chain.ancestry_calls.get(), 1);
 	}
 
 	#[test]
