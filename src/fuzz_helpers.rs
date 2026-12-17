@@ -16,7 +16,7 @@
 
 use crate::{
 	round::{Round, RoundParams},
-	vote_graph::VoteGraph,
+	vote_graph::{InsertResult, VoteGraph},
 	voter_set::VoterSet,
 	Chain, Error, Precommit, Prevote,
 };
@@ -324,7 +324,7 @@ pub fn execute_fuzzed_vote(data: &[u8]) {
 		let omit = voter_combination(voter, k, n - 1, f);
 		for &j in voters().iter().filter(|j| !omit.contains(j)) {
 			let vote = prevotes[j as usize].clone();
-			round.import_prevote(&FuzzChain, vote, j, j).unwrap();
+			round.import_prevote(&FuzzChain, vote, j, j);
 		}
 
 		// Determine precommit target for `voter` (i.e. the prevote ghost).
@@ -348,7 +348,7 @@ pub fn execute_fuzzed_vote(data: &[u8]) {
 		let omit = voter_combination(voter, k, n - 1, f);
 		for &j in voters().iter().filter(|j| !omit.contains(j)) {
 			let vote = precommits[j as usize].clone();
-			round.import_precommit(&FuzzChain, j, vec![(vote, j)]).unwrap();
+			round.import_precommit(&FuzzChain, vote, j, j);
 		}
 
 		// Start tracking completability and estimate.
@@ -358,7 +358,7 @@ pub fn execute_fuzzed_vote(data: &[u8]) {
 		// Import the remaining precommits.
 		for j in omit {
 			let vote = precommits[j as usize].clone();
-			round.import_precommit(&FuzzChain, j, vec![(vote, j)]).unwrap();
+			round.import_precommit(&FuzzChain, vote, j, j);
 
 			let new_state = round.state();
 
@@ -391,7 +391,7 @@ pub fn execute_fuzzed_vote(data: &[u8]) {
 			let old_ghost = round.state().prevote_ghost.expect("supermajority seen");
 
 			let vote = prevotes[v as usize].clone();
-			let result = round.import_prevote(&FuzzChain, vote, v, v).unwrap();
+			let result = round.import_prevote(&FuzzChain, vote, v, v);
 
 			// The prevote may be a duplicate, but never an equivocation.
 			assert!(result.equivocation.is_none());
@@ -445,7 +445,10 @@ pub fn execute_fuzzed_graph(data: &[u8]) {
 			Some(b) => b,
 		};
 
-		graph.insert(target_hash, target_number, new_prevote(), &FuzzChain).unwrap();
+		assert_eq!(
+			graph.insert(target_hash, target_number, new_prevote(), &FuzzChain),
+			InsertResult::Added
+		);
 
 		let new_prevote_ghost = graph.find_ghost(prevote_ghost, |v| v.prevote >= T);
 		if let Some(old_ghost) = prevote_ghost {
@@ -482,7 +485,10 @@ pub fn execute_fuzzed_graph(data: &[u8]) {
 		};
 
 		// Add the precommit vote to the graph.
-		graph.insert(target_hash, target_number, new_precommit(), &FuzzChain).unwrap();
+		assert_eq!(
+			graph.insert(target_hash, target_number, new_precommit(), &FuzzChain),
+			InsertResult::Added
+		);
 
 		// The already calculated prevote ghost should not change as a result of
 		// adding precommit weights.

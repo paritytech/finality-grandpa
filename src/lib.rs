@@ -71,10 +71,7 @@ mod std {
 	}
 }
 
-use crate::{
-	std::{collections::BTreeMap, vec::Vec},
-	voter_set::VoterSet,
-};
+use crate::{std::vec::Vec, voter_set::VoterSet};
 #[cfg(feature = "derive-codec")]
 use parity_scale_codec::{Decode, DecodeWithMemTracking, Encode};
 use round::ImportResult;
@@ -478,13 +475,8 @@ where
 				return false
 			}
 
-			if chain.block_number(signed.precommit.target_hash.clone()) !=
+			chain.block_number(signed.precommit.target_hash.clone()) ==
 				Some(signed.precommit.target_number)
-			{
-				return false
-			}
-
-			true
 		})
 		.collect::<Vec<_>>();
 
@@ -492,51 +484,20 @@ where
 		return Ok(validation_result)
 	}
 
-	// the base of the round is the lowest voted block on the chain of the commit
-	// target, or the commit target itself if there is none. the precommit with the
-	// lowest block number can't be used, as it might be an equivocating vote on
-	// another fork.
-	let base = valid_precommits
-		.iter()
-		.map(|signed| &signed.precommit)
-		.filter(|precommit| {
-			precommit.target_number < commit.target_number &&
-				chain.is_equal_or_descendent_of(
-					precommit.target_hash.clone(),
-					commit.target_hash.clone(),
-				)
-		})
-		.min_by_key(|precommit| precommit.target_number)
-		.map(|precommit| (precommit.target_hash.clone(), precommit.target_number))
-		.unwrap_or_else(|| (commit.target_hash.clone(), commit.target_number));
-
-	// the precommits of each voter, a voter with more than one is equivocating. two
-	// are enough to prove it, further ones are ignored by the round anyway.
-	let mut precommits = BTreeMap::<_, Vec<_>>::new();
-	for SignedPrecommit { precommit, id, signature } in &valid_precommits {
-		let votes = precommits.entry(id).or_default();
-		if votes.iter().any(|(p, _)| p == precommit) {
-			validation_result.num_duplicated_precommits += 1;
-		} else if votes.len() < 2 {
-			votes.push((precommit.clone(), signature.clone()));
-		}
-	}
-
-	// add all precommits to the round with correct counting logic
+	// add all precommits to a round with the commit target as base. precommits that are not for
+	// the commit target or a descendant of it don't count, unless they are from an equivocator.
 	let mut round = round::Round::new(round::RoundParams {
 		round_number: 0, // doesn't matter here.
 		voters: voters.clone(),
-		base,
+		base: (commit.target_hash.clone(), commit.target_number),
 	});
 
-	for (id, votes) in precommits {
-		match round.import_precommit(chain, id.clone(), votes) {
-			// a single precommit that is not for the round base or a descendant of it
-			// doesn't count for any block and is ignored.
-			Err(Error::NotDescendent) => {},
-			Ok(ImportResult { equivocation: Some(_), .. }) =>
-				validation_result.num_equivocations += 1,
-			Ok(_) => {},
+	for SignedPrecommit { precommit, id, signature } in valid_precommits {
+		match round.import_precommit(chain, precommit.clone(), id.clone(), signature.clone()) {
+			ImportResult { equivocation: Some(_), .. } => validation_result.num_equivocations += 1,
+			ImportResult { duplicated: true, .. } =>
+				validation_result.num_duplicated_precommits += 1,
+			_ => {},
 		}
 	}
 

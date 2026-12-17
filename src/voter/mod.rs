@@ -431,8 +431,7 @@ where
 	let mut last_round = VotingRound::completed(last_round_tracker, finalized_sender, None, env);
 
 	for vote in last_round_votes {
-		// bail if any votes are bad.
-		last_round.handle_vote(vote).ok()?;
+		last_round.handle_vote(vote);
 	}
 
 	if last_round.round_state().completable {
@@ -1029,6 +1028,17 @@ where
 		}
 	}
 
+	// the base is not signed, so its number must be checked.
+	if env.block_number(catch_up.base_hash.clone()) != Some(catch_up.base_number) {
+		trace!(
+			target: LOG_TARGET,
+			"Ignoring invalid catch up, base {:?} has a wrong block number",
+			(&catch_up.base_hash, catch_up.base_number),
+		);
+
+		return None
+	}
+
 	let mut round = crate::round::Round::new(crate::round::RoundParams {
 		round_number: catch_up.round_number,
 		voters: voters.clone(),
@@ -1037,34 +1047,12 @@ where
 
 	// import prevotes first.
 	for crate::SignedPrevote { prevote, id, signature } in catch_up.prevotes {
-		match round.import_prevote(env, prevote, id, signature) {
-			Ok(_) => {},
-			Err(e) => {
-				trace!(
-					target: LOG_TARGET,
-					"Ignoring invalid catch up, error importing prevote: {:?}",
-					e,
-				);
-
-				return None
-			},
-		}
+		round.import_prevote(env, prevote, id, signature);
 	}
 
 	// then precommits.
 	for crate::SignedPrecommit { precommit, id, signature } in catch_up.precommits {
-		match round.import_precommit(env, id, vec![(precommit, signature)]) {
-			Ok(_) => {},
-			Err(e) => {
-				trace!(
-					target: LOG_TARGET,
-					"Ignoring invalid catch up, error importing precommit: {:?}",
-					e,
-				);
-
-				return None
-			},
-		}
+		round.import_precommit(env, precommit, id, signature);
 	}
 
 	let state = round.state();
@@ -1350,7 +1338,8 @@ mod tests {
 							_ => false,
 						});
 						let votes = vec![prevote, precommit].into_iter().map(Result::Ok);
-						futures::stream::iter(votes).forward(round_sink).map(|_| stream) // send our prevote
+						futures::stream::iter(votes).forward(round_sink).map(|_| stream)
+						// send our prevote
 					})
 					.then(|stream| {
 						stream
@@ -1541,6 +1530,248 @@ mod tests {
 		assert_eq!(round.precommit_ids().collect::<Vec<_>>(), vec![Id(1), Id(2), Id(3), Id(3)]);
 		assert_eq!(env.precommit_equivocations.lock().len(), 1);
 		assert_eq!(env.precommit_equivocations.lock()[0].identity, Id(3));
+	}
+
+	#[test]
+	fn import_commit_with_duplicated_vote_not_on_round_base_chain() {
+		let local_id = Id(5);
+		let voters = VoterSet::new([local_id, Id(1), Id(2), Id(3)].iter().map(|id| (*id, 1)))
+			.expect("nonempty");
+
+		let (network, _routing_task) = testing::environment::make_network();
+		let env = Arc::new(Environment::new(network, local_id));
+		env.with_chain(|chain| {
+			chain.push_blocks(GENESIS_HASH, &["A", "B", "C"]);
+			chain.push_blocks("A", &["X"]);
+		});
+
+		let block = |hash| (hash, env.with_chain(|chain| chain.number(hash)));
+		let make_precommit = |hash, id: Id| {
+			let (target_hash, target_number) = block(hash);
+			SignedPrecommit {
+				precommit: Precommit { target_hash, target_number },
+				signature: Signature(id.0),
+				id,
+			}
+		};
+
+		let (target_hash, target_number) = block("C");
+
+		// voter 3 votes once for a block below the round base "B" or on another fork, but
+		// the vote is included twice. this is no equivocation and the vote is ignored.
+		for vote in ["A", "X"] {
+			let precommits = vec![
+				make_precommit("C", Id(1)),
+				make_precommit("C", Id(2)),
+				make_precommit("C", local_id),
+				make_precommit(vote, Id(3)),
+				make_precommit(vote, Id(3)),
+			];
+			let commit = Commit { target_hash, target_number, precommits };
+
+			let (finalized_sender, _finalized_receiver) = mpsc::unbounded();
+			let mut round = VotingRound::new(
+				1,
+				voters.clone(),
+				block("B"),
+				None,
+				finalized_sender,
+				env.clone(),
+			);
+
+			assert_eq!(round.check_and_import_from_commit(&commit).unwrap(), Some(block("C")));
+			assert_eq!(round.precommit_ids().collect::<Vec<_>>(), vec![Id(1), Id(2), local_id]);
+			assert!(env.precommit_equivocations.lock().is_empty());
+		}
+	}
+
+	#[test]
+	fn import_commit_detects_equivocation_with_earlier_vote() {
+		let local_id = Id(5);
+		let voters = VoterSet::new([local_id, Id(1), Id(2), Id(3)].iter().map(|id| (*id, 1)))
+			.expect("nonempty");
+
+		let (network, _routing_task) = testing::environment::make_network();
+		let env = Arc::new(Environment::new(network, local_id));
+		env.with_chain(|chain| chain.push_blocks(GENESIS_HASH, &["A", "B", "C"]));
+
+		let block = |hash| (hash, env.with_chain(|chain| chain.number(hash)));
+		let make_precommit = |hash, id: Id| {
+			let (target_hash, target_number) = block(hash);
+			SignedPrecommit {
+				precommit: Precommit { target_hash, target_number },
+				signature: Signature(id.0),
+				id,
+			}
+		};
+
+		let (finalized_sender, _finalized_receiver) = mpsc::unbounded();
+		let mut round =
+			VotingRound::new(1, voters, block("B"), None, finalized_sender, env.clone());
+
+		// voter 3 precommits C, which the round imports.
+		let SignedPrecommit { precommit, signature, id } = make_precommit("C", Id(3));
+		round.handle_vote(SignedMessage { message: Message::Precommit(precommit), signature, id });
+
+		// the commit carries the second precommit of voter 3, which is below the round base.
+		let (target_hash, target_number) = block("C");
+		let precommits = vec![
+			make_precommit("C", Id(1)),
+			make_precommit("C", Id(2)),
+			make_precommit("C", local_id),
+			make_precommit("A", Id(3)),
+		];
+		let commit = Commit { target_hash, target_number, precommits };
+
+		assert_eq!(round.check_and_import_from_commit(&commit).unwrap(), Some(block("C")));
+		assert_eq!(env.precommit_equivocations.lock().len(), 1);
+		assert_eq!(env.precommit_equivocations.lock()[0].identity, Id(3));
+	}
+
+	#[test]
+	fn handle_vote_detects_equivocation_with_vote_below_round_base() {
+		let local_id = Id(5);
+		let voters = VoterSet::new([local_id, Id(1), Id(2), Id(3)].iter().map(|id| (*id, 1)))
+			.expect("nonempty");
+
+		let (network, _routing_task) = testing::environment::make_network();
+		let env = Arc::new(Environment::new(network, local_id));
+		env.with_chain(|chain| chain.push_blocks(GENESIS_HASH, &["A", "B", "C"]));
+
+		let block = |hash| (hash, env.with_chain(|chain| chain.number(hash)));
+		let prevote = |hash, id: Id| {
+			let (target_hash, target_number) = block(hash);
+			SignedMessage {
+				message: Message::Prevote(Prevote { target_hash, target_number }),
+				signature: Signature(id.0),
+				id,
+			}
+		};
+		let precommit = |hash, id: Id| {
+			let (target_hash, target_number) = block(hash);
+			SignedMessage {
+				message: Message::Precommit(Precommit { target_hash, target_number }),
+				signature: Signature(id.0),
+				id,
+			}
+		};
+
+		let (finalized_sender, _finalized_receiver) = mpsc::unbounded();
+		let mut round =
+			VotingRound::new(1, voters, block("B"), None, finalized_sender, env.clone());
+
+		// a first vote below the round base "B" doesn't count.
+		for id in [Id(1), Id(2)] {
+			round.handle_vote(prevote("A", id));
+			round.handle_vote(precommit("A", id));
+		}
+		assert_eq!(round.prevote_ids().count(), 0);
+		assert_eq!(round.precommit_ids().count(), 0);
+
+		// voter 1 votes again below the round base, voter 2 for "C".
+		for (hash, id) in [(GENESIS_HASH, Id(1)), ("C", Id(2))] {
+			round.handle_vote(prevote(hash, id));
+			round.handle_vote(precommit(hash, id));
+		}
+
+		// voter 3 votes for "C" and then below the round base.
+		for (hash, id) in [("C", Id(3)), ("A", Id(3))] {
+			round.handle_vote(prevote(hash, id));
+			round.handle_vote(precommit(hash, id));
+		}
+
+		assert_eq!(
+			env.prevote_equivocations.lock().iter().map(|e| e.identity).collect::<Vec<_>>(),
+			vec![Id(1), Id(2), Id(3)],
+		);
+		assert_eq!(
+			env.precommit_equivocations
+				.lock()
+				.iter()
+				.map(|e| e.identity)
+				.collect::<Vec<_>>(),
+			vec![Id(1), Id(2), Id(3)],
+		);
+		assert_eq!(round.prevote_ids().count(), 6);
+		assert_eq!(round.precommit_ids().count(), 6);
+	}
+
+	// a completed round in which voter 3 equivocates with a vote below the round base "B",
+	// and a catch up built from its historical votes.
+	fn round_with_equivocation_below_base(
+		env: &Environment,
+		voters: &VoterSet<Id>,
+	) -> CatchUp<&'static str, u32, Signature, Id> {
+		env.with_chain(|chain| chain.push_blocks(GENESIS_HASH, &["A", "B", "C"]));
+		let block = |hash| (hash, env.with_chain(|chain| chain.number(hash)));
+
+		let mut round = crate::round::Round::new(crate::round::RoundParams {
+			round_number: 1,
+			voters: voters.clone(),
+			base: block("B"),
+		});
+
+		for (hash, id) in [("A", Id(3)), ("C", Id(1)), ("C", Id(2)), ("C", Id(3)), ("C", Id(5))] {
+			let (target_hash, target_number) = block(hash);
+			round.import_prevote(env, Prevote { target_hash, target_number }, id, Signature(id.0));
+			round.import_precommit(
+				env,
+				Precommit { target_hash, target_number },
+				id,
+				Signature(id.0),
+			);
+		}
+		assert!(round.completable());
+
+		let mut prevotes = Vec::new();
+		let mut precommits = Vec::new();
+		for SignedMessage { message, signature, id } in
+			round.historical_votes().seen().iter().cloned()
+		{
+			match message {
+				Message::Prevote(prevote) =>
+					prevotes.push(crate::SignedPrevote { prevote, signature, id }),
+				Message::Precommit(precommit) =>
+					precommits.push(SignedPrecommit { precommit, signature, id }),
+				Message::PrimaryPropose(_) => {},
+			}
+		}
+
+		let (base_hash, base_number) = round.base();
+		CatchUp { round_number: 1, prevotes, precommits, base_hash, base_number }
+	}
+
+	#[test]
+	fn validate_catch_up_accepts_votes_below_base_of_equivocator() {
+		let voters = VoterSet::new([Id(1), Id(2), Id(3), Id(5)].iter().map(|id| (*id, 1)))
+			.expect("nonempty");
+		let (network, _routing_task) = testing::environment::make_network();
+		let env = Environment::new(network, Id(5));
+
+		let catch_up = round_with_equivocation_below_base(&env, &voters);
+		assert!(catch_up
+			.precommits
+			.iter()
+			.any(|signed| signed.id == Id(3) && signed.precommit.target_hash == "A"));
+
+		assert!(validate_catch_up(catch_up, &env, &voters, 0).is_some());
+	}
+
+	#[test]
+	fn validate_catch_up_rejects_wrong_base_number() {
+		let voters = VoterSet::new([Id(1), Id(2), Id(3), Id(5)].iter().map(|id| (*id, 1)))
+			.expect("nonempty");
+		let (network, _routing_task) = testing::environment::make_network();
+		let env = Environment::new(network, Id(5));
+
+		let mut catch_up = round_with_equivocation_below_base(&env, &voters);
+		catch_up.prevotes.retain(|signed| signed.prevote.target_hash != "A");
+		catch_up.precommits.retain(|signed| signed.precommit.target_hash != "A");
+		assert!(validate_catch_up(catch_up.clone(), &env, &voters, 0).is_some());
+
+		// "B" is block 3.
+		let catch_up = CatchUp { base_number: 1000, ..catch_up };
+		assert!(validate_catch_up(catch_up, &env, &voters, 0).is_none());
 	}
 
 	#[test]
@@ -1746,7 +1977,7 @@ mod tests {
 		// moves backwards.
 		let sender = Id(67);
 		let (_, round_sink) = network.make_round_comms(1, sender);
-		let last_precommit = Message::Precommit(Precommit { target_hash: "D", target_number: 3 });
+		let last_precommit = Message::Precommit(Precommit { target_hash: "D", target_number: 5 });
 		pool.spawner()
 			.spawn(
 				stream::iter(iter::once(Ok(last_precommit)))

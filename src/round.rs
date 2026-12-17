@@ -28,7 +28,7 @@ use crate::{
 		fmt,
 		vec::Vec,
 	},
-	vote_graph::VoteGraph,
+	vote_graph::{InsertResult, VoteGraph},
 	voter_set::{VoterInfo, VoterSet},
 	weights::{VoteWeight, VoterWeight},
 };
@@ -50,19 +50,23 @@ pub enum Phase {
 
 /// The observed vote from a single voter.
 enum VoteMultiplicity<Vote, Signature> {
-	/// A single vote has been observed from the voter.
+	/// A single vote for the round base or a descendant of it has been observed from the
+	/// voter. It counts for its target and all ancestors of it.
 	Single(Vote, Signature),
+	/// A single vote that is not for the round base or a descendant of it has been observed
+	/// from the voter. It doesn't count for any block, but makes any further vote of the
+	/// voter an equivocation.
+	Tracked(Vote, Signature),
 	/// At least two votes have been observed from the voter,
 	/// i.e. an equivocation.
 	Equivocated((Vote, Signature), (Vote, Signature)),
 }
 
-impl<Vote: Eq, Signature: Eq> VoteMultiplicity<Vote, Signature> {
-	fn contains(&self, vote: &Vote, signature: &Signature) -> bool {
+impl<Vote: Eq, Signature> VoteMultiplicity<Vote, Signature> {
+	fn contains(&self, vote: &Vote) -> bool {
 		match self {
-			VoteMultiplicity::Single(v, s) => v == vote && s == signature,
-			VoteMultiplicity::Equivocated((v1, s1), (v2, s2)) =>
-				v1 == vote && s1 == signature || v2 == vote && s2 == signature,
+			VoteMultiplicity::Single(v, _) | VoteMultiplicity::Tracked(v, _) => v == vote,
+			VoteMultiplicity::Equivocated((v1, _), (v2, _)) => v1 == vote || v2 == vote,
 		}
 	}
 }
@@ -73,9 +77,18 @@ struct VoteTracker<Id: Ord + Eq, Vote, Signature> {
 }
 
 /// Result of adding a vote.
-pub(crate) struct AddVoteResult<'a, Vote, Signature> {
-	multiplicity: Option<&'a VoteMultiplicity<Vote, Signature>>,
-	duplicated: bool,
+enum AddVoteResult<Vote, Signature> {
+	/// The first vote of the voter, it is for the round base or a descendant of it.
+	Single,
+	/// The first vote of the voter, it is not for the round base or a descendant of it.
+	Tracked,
+	/// The vote makes the voter an equivocator. `first_counted` is `false` if the first vote
+	/// was only tracked.
+	Equivocated { first: (Vote, Signature), second: (Vote, Signature), first_counted: bool },
+	/// The vote was already added.
+	Duplicated,
+	/// The voter is already an equivocator, further votes are ignored.
+	Ignored,
 }
 
 impl<Id: Ord + Eq + Clone, Vote: Clone + Eq, Signature: Clone + Eq>
@@ -85,13 +98,11 @@ impl<Id: Ord + Eq + Clone, Vote: Clone + Eq, Signature: Clone + Eq>
 		VoteTracker { votes: BTreeMap::new(), current_weight: VoteWeight(0) }
 	}
 
-	// track a vote, returning a value containing the multiplicity of all votes from this ID
-	// and a bool indicating if the vote is duplicated.
-	// if the vote is the first equivocation, returns a value indicating
-	// it as such (the new vote is always the last in the multiplicity).
+	// track a vote. `insert_into_graph` inserts the vote into the vote graph, which counts it for
+	// its target and all ancestors of it. it is only called for the first vote of a voter.
 	//
-	// if the vote is a further equivocation, it is ignored and there is nothing
-	// to do.
+	// a first vote whose target is not the round base or a descendant of it is only tracked. a second, different vote makes the
+	// voter an equivocator, who counts for all blocks. further votes are ignored.
 	//
 	// since this struct doesn't track the round-number of votes, that must be set
 	// by the caller.
@@ -101,30 +112,39 @@ impl<Id: Ord + Eq + Clone, Vote: Clone + Eq, Signature: Clone + Eq>
 		vote: Vote,
 		signature: Signature,
 		weight: VoterWeight,
+		insert_into_graph: impl FnOnce() -> InsertResult,
 	) -> AddVoteResult<Vote, Signature> {
 		match self.votes.entry(id) {
-			Entry::Vacant(vacant) => {
-				self.current_weight = self.current_weight + weight;
-				let multiplicity = vacant.insert(VoteMultiplicity::Single(vote, signature));
-
-				AddVoteResult { multiplicity: Some(multiplicity), duplicated: false }
+			Entry::Vacant(vacant) => match insert_into_graph() {
+				InsertResult::Added => {
+					self.current_weight = self.current_weight + weight;
+					vacant.insert(VoteMultiplicity::Single(vote, signature));
+					AddVoteResult::Single
+				},
+				InsertResult::NoDescendant => {
+					vacant.insert(VoteMultiplicity::Tracked(vote, signature));
+					AddVoteResult::Tracked
+				},
 			},
 			Entry::Occupied(mut occupied) => {
-				if occupied.get().contains(&vote, &signature) {
-					return AddVoteResult { multiplicity: None, duplicated: true }
+				if occupied.get().contains(&vote) {
+					return AddVoteResult::Duplicated
 				}
 
-				// import, but ignore further equivocations.
-				let new_val = match *occupied.get_mut() {
-					VoteMultiplicity::Single(ref v, ref s) =>
-						VoteMultiplicity::Equivocated((v.clone(), s.clone()), (vote, signature)),
-					VoteMultiplicity::Equivocated(_, _) =>
-						return AddVoteResult { multiplicity: None, duplicated: false },
+				let (first, first_counted) = match occupied.get() {
+					VoteMultiplicity::Single(v, s) => ((v.clone(), s.clone()), true),
+					VoteMultiplicity::Tracked(v, s) => ((v.clone(), s.clone()), false),
+					VoteMultiplicity::Equivocated(..) => return AddVoteResult::Ignored,
 				};
 
-				*occupied.get_mut() = new_val;
+				if !first_counted {
+					self.current_weight = self.current_weight + weight;
+				}
 
-				AddVoteResult { multiplicity: Some(&*occupied.into_mut()), duplicated: false }
+				let second = (vote, signature);
+				occupied.insert(VoteMultiplicity::Equivocated(first.clone(), second.clone()));
+
+				AddVoteResult::Equivocated { first, second, first_counted }
 			},
 		}
 	}
@@ -136,6 +156,7 @@ impl<Id: Ord + Eq + Clone, Vote: Clone + Eq, Signature: Clone + Eq>
 		for (id, vote) in &self.votes {
 			match vote {
 				VoteMultiplicity::Single(v, s) => votes.push((id.clone(), v.clone(), s.clone())),
+				VoteMultiplicity::Tracked(..) => {},
 				VoteMultiplicity::Equivocated((v1, s1), (v2, s2)) => {
 					votes.push((id.clone(), v1.clone(), s1.clone()));
 					votes.push((id.clone(), v2.clone(), s2.clone()));
@@ -148,7 +169,13 @@ impl<Id: Ord + Eq + Clone, Vote: Clone + Eq, Signature: Clone + Eq>
 
 	// Current vote weight and number of participants.
 	fn participation(&self) -> (VoteWeight, usize) {
-		(self.current_weight, self.votes.len())
+		let participants = self
+			.votes
+			.values()
+			.filter(|vote| !matches!(vote, VoteMultiplicity::Tracked(..)))
+			.count();
+
+		(self.current_weight, participants)
 	}
 }
 
@@ -254,7 +281,10 @@ where
 	/// Import a prevote. Returns an equivocation proof, if the vote is an equivocation,
 	/// and a bool indicating if the vote is duplicated (see `ImportResult`).
 	///
-	/// Ignores duplicate prevotes (not equivocations).
+	/// Ignores duplicate prevotes (not equivocations) and prevotes whose `target_number`
+	/// doesn't match their `target_hash`. A first prevote that is not for the round base or a
+	/// descendant of it doesn't count for any block, but makes any further prevote of the
+	/// voter an equivocation.
 	#[cfg_attr(not(feature = "std"), allow(unused))]
 	pub(crate) fn import_prevote<C: Chain<H, N>>(
 		&mut self,
@@ -262,68 +292,51 @@ where
 		prevote: Prevote<H, N>,
 		signer: Id,
 		signature: Signature,
-	) -> Result<ImportResult<Id, Prevote<H, N>, Signature>, crate::Error> {
-		let mut import_result = ImportResult::default();
+	) -> ImportResult<Id, Prevote<H, N>, Signature> {
+		let mut import_result = ImportResult { valid_voter: false, ..Default::default() };
 
 		let info = match self.context.voters().get(&signer) {
 			Some(info) => info.clone(),
-			None => return Ok(import_result),
+			None => return import_result,
 		};
-
 		import_result.valid_voter = true;
-		let weight = info.weight();
 
-		let equivocation = {
-			let multiplicity = match self.prevote.add_vote(
-				signer.clone(),
-				prevote.clone(),
-				signature.clone(),
-				weight,
-			) {
-				AddVoteResult { multiplicity: Some(m), .. } => m,
-				AddVoteResult { duplicated, .. } => {
-					import_result.duplicated = duplicated;
-					return Ok(import_result)
-				},
-			};
-			let round_number = self.round_number;
+		if chain.block_number(prevote.target_hash.clone()) != Some(prevote.target_number) {
+			return import_result
+		}
 
-			match multiplicity {
-				VoteMultiplicity::Single(single_vote, _) => {
-					let vote = Vote::new(&info, Phase::Prevote);
+		let (target_hash, target_number) = (prevote.target_hash.clone(), prevote.target_number);
+		let vote = Vote::new(&info, Phase::Prevote);
+		match self.prevote.add_vote(
+			signer.clone(),
+			prevote.clone(),
+			signature.clone(),
+			info.weight(),
+			|| self.graph.insert(target_hash, target_number, vote, chain),
+		) {
+			AddVoteResult::Single => {
+				let message = Message::Prevote(prevote);
+				self.historical_votes
+					.push_vote(SignedMessage { id: signer, signature, message });
+			},
+			AddVoteResult::Equivocated { first, second, first_counted } => {
+				// mark the equivocator as such. no need to "undo" the first vote.
+				self.context.equivocated(&info, Phase::Prevote);
+				self.push_equivocation(&signer, &first, &second, first_counted, Message::Prevote);
 
-					self.graph.insert(
-						single_vote.target_hash.clone(),
-						single_vote.target_number,
-						vote,
-						chain,
-					)?;
-
-					// Push the vote into HistoricalVotes.
-					let message = Message::Prevote(prevote);
-					let signed_message = SignedMessage { id: signer, signature, message };
-					self.historical_votes.push_vote(signed_message);
-
-					None
-				},
-				VoteMultiplicity::Equivocated(ref first, ref second) => {
-					// mark the equivocator as such. no need to "undo" the first vote.
-					self.context.equivocated(&info, Phase::Prevote);
-
-					// Push the vote into HistoricalVotes.
-					let message = Message::Prevote(prevote);
-					let signed_message = SignedMessage { id: signer.clone(), signature, message };
-					self.historical_votes.push_vote(signed_message);
-
-					Some(Equivocation {
-						round_number,
-						identity: signer,
-						first: first.clone(),
-						second: second.clone(),
-					})
-				},
-			}
-		};
+				import_result.equivocation = Some(Equivocation {
+					round_number: self.round_number,
+					identity: signer,
+					first,
+					second,
+				});
+			},
+			AddVoteResult::Duplicated => {
+				import_result.duplicated = true;
+				return import_result
+			},
+			AddVoteResult::Tracked | AddVoteResult::Ignored => return import_result,
+		}
 
 		// update prevote-GHOST
 		let threshold = self.threshold();
@@ -334,99 +347,89 @@ where
 		}
 
 		self.update();
-		import_result.equivocation = equivocation;
-		Ok(import_result)
+		import_result
 	}
 
-	/// Import the precommits of a voter. Returns an equivocation proof, if the votes
-	/// are an equivocation, and a bool indicating if a vote is duplicated (see `ImportResult`).
+	/// Import a precommit. Returns an equivocation proof, if the vote is an equivocation,
+	/// and a bool indicating if the vote is duplicated (see `ImportResult`).
 	///
-	/// Ignores duplicate precommits (not equivocations).
-	///
-	/// A single precommit must be for the round base or a descendant of it. An
-	/// equivocating voter counts for all blocks, so if its precommits are passed
-	/// together they can be for any block.
+	/// Ignores duplicate precommits (not equivocations) and precommits whose `target_number`
+	/// doesn't match their `target_hash`. A first precommit that is not for the round base or
+	/// a descendant of it doesn't count for any block, but makes any further precommit of the
+	/// voter an equivocation.
 	pub(crate) fn import_precommit<C: Chain<H, N>>(
 		&mut self,
 		chain: &C,
+		precommit: Precommit<H, N>,
 		signer: Id,
-		precommits: Vec<(Precommit<H, N>, Signature)>,
-	) -> Result<ImportResult<Id, Precommit<H, N>, Signature>, crate::Error> {
-		let mut import_result = ImportResult::default();
+		signature: Signature,
+	) -> ImportResult<Id, Precommit<H, N>, Signature> {
+		let mut import_result = ImportResult { valid_voter: false, ..Default::default() };
 
 		let info = match self.context.voters().get(&signer) {
 			Some(info) => info.clone(),
-			None => return Ok(import_result),
+			None => return import_result,
 		};
 		import_result.valid_voter = true;
-		let weight = info.weight();
-		let round_number = self.round_number;
 
-		// the first vote of the voter, as long as no other vote makes it an equivocation.
-		let mut single = None;
-		let mut imported = false;
-
-		for (precommit, signature) in precommits {
-			match self.precommit.add_vote(
-				signer.clone(),
-				precommit.clone(),
-				signature.clone(),
-				weight,
-			) {
-				AddVoteResult { multiplicity: Some(VoteMultiplicity::Single(..)), .. } =>
-					single = Some((precommit, signature)),
-				AddVoteResult {
-					multiplicity: Some(VoteMultiplicity::Equivocated(first, second)),
-					..
-				} => {
-					// mark the equivocator as such. no need to "undo" the first vote.
-					self.context.equivocated(&info, Phase::Precommit);
-
-					import_result.equivocation = Some(Equivocation {
-						round_number,
-						identity: signer.clone(),
-						first: first.clone(),
-						second: second.clone(),
-					});
-
-					// Push the votes into HistoricalVotes.
-					for (precommit, signature) in
-						single.take().into_iter().chain(Some((precommit, signature)))
-					{
-						let message = Message::Precommit(precommit);
-						let signed_message =
-							SignedMessage { id: signer.clone(), signature, message };
-						self.historical_votes.push_vote(signed_message);
-					}
-
-					imported = true;
-				},
-				AddVoteResult { duplicated, .. } => import_result.duplicated |= duplicated,
-			}
+		if chain.block_number(precommit.target_hash.clone()) != Some(precommit.target_number) {
+			return import_result
 		}
 
-		if let Some((precommit, signature)) = single {
-			let vote = Vote::new(&info, Phase::Precommit);
+		let (target_hash, target_number) = (precommit.target_hash.clone(), precommit.target_number);
+		let vote = Vote::new(&info, Phase::Precommit);
+		match self.precommit.add_vote(
+			signer.clone(),
+			precommit.clone(),
+			signature.clone(),
+			info.weight(),
+			|| self.graph.insert(target_hash, target_number, vote, chain),
+		) {
+			AddVoteResult::Single => {
+				let message = Message::Precommit(precommit);
+				self.historical_votes
+					.push_vote(SignedMessage { id: signer, signature, message });
+			},
+			AddVoteResult::Equivocated { first, second, first_counted } => {
+				// mark the equivocator as such. no need to "undo" the first vote.
+				self.context.equivocated(&info, Phase::Precommit);
+				self.push_equivocation(&signer, &first, &second, first_counted, Message::Precommit);
 
-			self.graph.insert(
-				precommit.target_hash.clone(),
-				precommit.target_number,
-				vote,
-				chain,
-			)?;
+				import_result.equivocation = Some(Equivocation {
+					round_number: self.round_number,
+					identity: signer,
+					first,
+					second,
+				});
+			},
+			AddVoteResult::Duplicated => {
+				import_result.duplicated = true;
+				return import_result
+			},
+			AddVoteResult::Tracked | AddVoteResult::Ignored => return import_result,
+		}
 
-			let message = Message::Precommit(precommit);
-			let signed_message = SignedMessage { id: signer, signature, message };
+		self.update();
+		import_result
+	}
+
+	// records the votes of a new equivocator in the historical votes. the first vote is
+	// already recorded if it was counted.
+	fn push_equivocation<V: Clone>(
+		&mut self,
+		signer: &Id,
+		first: &(V, Signature),
+		second: &(V, Signature),
+		first_counted: bool,
+		message: fn(V) -> Message<H, N>,
+	) {
+		let votes = if first_counted { None } else { Some(first) };
+
+		for (vote, signature) in votes.into_iter().chain(Some(second)).cloned() {
+			let signed_message =
+				SignedMessage { id: signer.clone(), signature, message: message(vote) };
 			self.historical_votes.push_vote(signed_message);
-
-			imported = true;
 		}
-
-		if imported {
-			self.update();
-		}
-
-		Ok(import_result)
 	}
 
 	/// Return the current state.
@@ -476,6 +479,8 @@ where
 						} else {
 							None
 						},
+					// a tracked vote doesn't count for any block.
+					VoteMultiplicity::Tracked(..) => None,
 					VoteMultiplicity::Equivocated(ref a, ref b) => {
 						let res = match self.yielded {
 							0 => Some(a.clone()),
@@ -496,13 +501,15 @@ where
 			.votes
 			.iter()
 			.filter(move |&(_id, multiplicity)| {
-				if let VoteMultiplicity::Single(ref v, _) = *multiplicity {
+				match multiplicity {
 					// if there is a single vote from this voter, we only include it
 					// if it branches off of the target.
-					chain.is_equal_or_descendent_of(f_hash.clone(), v.target_hash.clone())
-				} else {
+					VoteMultiplicity::Single(v, _) =>
+						chain.is_equal_or_descendent_of(f_hash.clone(), v.target_hash.clone()),
+					// a tracked vote doesn't count for any block.
+					VoteMultiplicity::Tracked(..) => false,
 					// equivocations count for everything, so we always include them.
-					true
+					VoteMultiplicity::Equivocated(..) => true,
 				}
 			})
 			.flat_map(|(id, multiplicity)| {
@@ -601,7 +608,7 @@ where
 				// could have commit-supermajority.
 				self.graph
 					.find_ghost(Some((b_hash, b_num)), possible_to_precommit)
-					.map_or(true, |x| x == (g_hash, g_num))
+					.is_none_or(|x| x == (g_hash, g_num))
 			}
 		})
 	}
@@ -724,21 +731,15 @@ mod tests {
 		let mut round =
 			Round::new(RoundParams { round_number: 1, voters: voters(), base: ("C", 4) });
 
-		round
-			.import_prevote(&chain, Prevote::new("FC", 10), "Alice", Signature("Alice"))
-			.unwrap();
+		round.import_prevote(&chain, Prevote::new("FC", 10), "Alice", Signature("Alice"));
 
-		round
-			.import_prevote(&chain, Prevote::new("ED", 10), "Bob", Signature("Bob"))
-			.unwrap();
+		round.import_prevote(&chain, Prevote::new("ED", 10), "Bob", Signature("Bob"));
 
 		assert_eq!(round.prevote_ghost, Some(("E", 6)));
 		assert_eq!(round.estimate(), Some(&("E", 6)));
 		assert!(!round.completable());
 
-		round
-			.import_prevote(&chain, Prevote::new("F", 7), "Eve", Signature("Eve"))
-			.unwrap();
+		round.import_prevote(&chain, Prevote::new("F", 7), "Eve", Signature("Eve"));
 
 		assert_eq!(round.prevote_ghost, Some(("E", 6)));
 		assert_eq!(round.estimate(), Some(&("E", 6)));
@@ -754,36 +755,24 @@ mod tests {
 		let mut round =
 			Round::new(RoundParams { round_number: 1, voters: voters(), base: ("C", 4) });
 
-		round
-			.import_precommit(&chain, "Alice", vec![(Precommit::new("FC", 10), Signature("Alice"))])
-			.unwrap();
+		round.import_precommit(&chain, Precommit::new("FC", 10), "Alice", Signature("Alice"));
 
-		round
-			.import_precommit(&chain, "Bob", vec![(Precommit::new("ED", 10), Signature("Bob"))])
-			.unwrap();
+		round.import_precommit(&chain, Precommit::new("ED", 10), "Bob", Signature("Bob"));
 
 		assert_eq!(round.finalized, None);
 
 		// import some prevotes.
 		{
-			round
-				.import_prevote(&chain, Prevote::new("FC", 10), "Alice", Signature("Alice"))
-				.unwrap();
+			round.import_prevote(&chain, Prevote::new("FC", 10), "Alice", Signature("Alice"));
 
-			round
-				.import_prevote(&chain, Prevote::new("ED", 10), "Bob", Signature("Bob"))
-				.unwrap();
+			round.import_prevote(&chain, Prevote::new("ED", 10), "Bob", Signature("Bob"));
 
-			round
-				.import_prevote(&chain, Prevote::new("EA", 7), "Eve", Signature("Eve"))
-				.unwrap();
+			round.import_prevote(&chain, Prevote::new("EA", 7), "Eve", Signature("Eve"));
 
 			assert_eq!(round.finalized, Some(("E", 6)));
 		}
 
-		round
-			.import_precommit(&chain, "Eve", vec![(Precommit::new("EA", 7), Signature("Eve"))])
-			.unwrap();
+		round.import_precommit(&chain, Precommit::new("EA", 7), "Eve", Signature("Eve"));
 
 		assert_eq!(round.finalized, Some(("EA", 7)));
 	}
@@ -806,7 +795,6 @@ mod tests {
 				"Eve", // 3 on F, E
 				Signature("Eve-1"),
 			)
-			.unwrap()
 			.equivocation
 			.is_none());
 
@@ -820,7 +808,6 @@ mod tests {
 				"Eve", // still 3 on E
 				Signature("Eve-2"),
 			)
-			.unwrap()
 			.equivocation
 			.is_some());
 
@@ -832,7 +819,6 @@ mod tests {
 				"Eve", // still 3 on F and E
 				Signature("Eve-2"),
 			)
-			.unwrap()
 			.equivocation
 			.is_none());
 
@@ -847,7 +833,6 @@ mod tests {
 				"Bob", // add 7 to FA and you get FA.
 				Signature("Bob-1"),
 			)
-			.unwrap()
 			.equivocation
 			.is_none());
 
@@ -865,20 +850,15 @@ mod tests {
 			Round::new(RoundParams { round_number: 1, voters: voters(), base: ("C", 4) });
 
 		for id in ["Alice", "Bob"] {
-			round.import_prevote(&chain, Prevote::new("FC", 10), id, Signature(id)).unwrap();
+			round.import_prevote(&chain, Prevote::new("FC", 10), id, Signature(id));
 		}
 
 		// Bob (7) alone is below the threshold (10), Eve equivocates on a fork that
 		// doesn't include "FC" and is counted for every block.
-		round
-			.import_precommit(&chain, "Bob", vec![(Precommit::new("FC", 10), Signature("Bob"))])
-			.unwrap();
-		round
-			.import_precommit(&chain, "Eve", vec![(Precommit::new("EA", 7), Signature("Eve-1"))])
-			.unwrap();
+		round.import_precommit(&chain, Precommit::new("FC", 10), "Bob", Signature("Bob"));
+		round.import_precommit(&chain, Precommit::new("EA", 7), "Eve", Signature("Eve-1"));
 		assert!(round
-			.import_precommit(&chain, "Eve", vec![(Precommit::new("EB", 8), Signature("Eve-2"))])
-			.unwrap()
+			.import_precommit(&chain, Precommit::new("EB", 8), "Eve", Signature("Eve-2"))
 			.equivocation
 			.is_some());
 
@@ -897,6 +877,119 @@ mod tests {
 	}
 
 	#[test]
+	fn vote_not_on_base_chain_is_tracked() {
+		let mut chain = DummyChain::new();
+		chain.push_blocks(GENESIS_HASH, &["A", "B", "C", "D", "E", "F"]);
+		chain.push_blocks("F", &["FA", "FB", "FC"]);
+
+		let mut round =
+			Round::new(RoundParams { round_number: 1, voters: voters(), base: ("C", 4) });
+
+		// "A" is below the round base "C", the votes don't count for any block.
+		let prevote = round.import_prevote(&chain, Prevote::new("A", 2), "Eve", Signature("Eve"));
+		let precommit =
+			round.import_precommit(&chain, Precommit::new("A", 2), "Eve", Signature("Eve"));
+
+		assert!(prevote.equivocation.is_none());
+		assert!(precommit.equivocation.is_none());
+		assert_eq!(round.prevote_participation(), (VoteWeight(0), 0));
+		assert_eq!(round.precommit_participation(), (VoteWeight(0), 0));
+		assert!(round.prevotes().is_empty());
+		assert!(round.precommits().is_empty());
+		assert!(round.historical_votes().seen().is_empty());
+
+		// the same votes again are duplicates.
+		let precommit =
+			round.import_precommit(&chain, Precommit::new("A", 2), "Eve", Signature("Eve"));
+		assert!(precommit.duplicated);
+
+		// a second vote makes the voter an equivocator, who counts for all blocks.
+		let prevote =
+			round.import_prevote(&chain, Prevote::new("FC", 10), "Eve", Signature("Eve-2"));
+		let precommit =
+			round.import_precommit(&chain, Precommit::new("B", 3), "Eve", Signature("Eve-2"));
+
+		assert!(prevote.equivocation.is_some());
+		assert!(precommit.equivocation.is_some());
+		assert_eq!(round.prevote_participation(), (VoteWeight(3), 1));
+		assert_eq!(round.precommit_participation(), (VoteWeight(3), 1));
+		assert_eq!(round.historical_votes().seen().len(), 4);
+	}
+
+	struct CountingChain {
+		inner: DummyChain,
+		ancestry_calls: core::cell::Cell<usize>,
+	}
+
+	impl Chain<&'static str, u32> for CountingChain {
+		fn ancestry(
+			&self,
+			base: &'static str,
+			block: &'static str,
+		) -> Result<Vec<&'static str>, crate::Error> {
+			self.ancestry_calls.set(self.ancestry_calls.get() + 1);
+			self.inner.ancestry(base, block)
+		}
+
+		fn block_number(&self, hash: &'static str) -> Option<u32> {
+			self.inner.block_number(hash)
+		}
+	}
+
+	#[test]
+	fn ancestry_is_only_fetched_for_new_blocks() {
+		let mut inner = DummyChain::new();
+		inner.push_blocks(GENESIS_HASH, &["A", "B", "C", "D", "E", "F"]);
+		inner.push_blocks("E", &["EA", "EB", "EC", "ED"]);
+		inner.push_blocks("F", &["FA", "FB", "FC"]);
+		let chain = CountingChain { inner, ancestry_calls: Default::default() };
+
+		let mut round =
+			Round::new(RoundParams { round_number: 1, voters: voters(), base: ("C", 4) });
+
+		// votes for the base or blocks not above it don't need the chain.
+		round.import_prevote(&chain, Prevote::new("A", 2), "Eve", Signature("Eve"));
+		round.import_prevote(&chain, Prevote::new("C", 4), "Bob", Signature("Bob"));
+		assert_eq!(chain.ancestry_calls.get(), 0);
+
+		// only a new block needs its ancestry.
+		round.import_prevote(&chain, Prevote::new("FC", 10), "Alice", Signature("Alice"));
+		assert_eq!(chain.ancestry_calls.get(), 1);
+
+		// duplicates, equivocations and votes for blocks in the graph don't need it.
+		round.import_prevote(&chain, Prevote::new("FC", 10), "Alice", Signature("Alice"));
+		round.import_prevote(&chain, Prevote::new("ED", 10), "Eve", Signature("Eve-2"));
+		round.import_precommit(&chain, Precommit::new("FC", 10), "Alice", Signature("Alice"));
+		assert_eq!(chain.ancestry_calls.get(), 1);
+	}
+
+	#[test]
+	fn votes_with_wrong_block_number_are_ignored() {
+		let mut chain = DummyChain::new();
+		chain.push_blocks(GENESIS_HASH, &["A", "B", "C", "D", "E", "F"]);
+		chain.push_blocks("E", &["EA", "EB", "EC", "ED"]);
+		chain.push_blocks("F", &["FA", "FB", "FC"]);
+
+		let mut round =
+			Round::new(RoundParams { round_number: 1, voters: voters(), base: ("C", 4) });
+
+		// "FC" is block 10.
+		round.import_prevote(&chain, Prevote::new("FC", 9), "Eve", Signature("Eve"));
+		round.import_precommit(&chain, Precommit::new("FC", 9), "Eve", Signature("Eve"));
+
+		assert_eq!(round.prevote_participation(), (VoteWeight(0), 0));
+		assert_eq!(round.precommit_participation(), (VoteWeight(0), 0));
+		assert!(round.historical_votes().seen().is_empty());
+
+		// a vote with a wrong block number doesn't make an equivocation.
+		let result =
+			round.import_precommit(&chain, Precommit::new("ED", 10), "Eve", Signature("Eve"));
+
+		assert!(result.equivocation.is_none());
+		assert_eq!(round.precommits(), vec![("Eve", Precommit::new("ED", 10), Signature("Eve"))]);
+	}
+
+	#[test]
 	fn historical_votes_works() {
 		let mut chain = DummyChain::new();
 		chain.push_blocks(GENESIS_HASH, &["A", "B", "C", "D", "E", "F"]);
@@ -906,23 +999,15 @@ mod tests {
 		let mut round =
 			Round::new(RoundParams { round_number: 1, voters: voters(), base: ("C", 4) });
 
-		round
-			.import_prevote(&chain, Prevote::new("FC", 10), "Alice", Signature("Alice"))
-			.unwrap();
+		round.import_prevote(&chain, Prevote::new("FC", 10), "Alice", Signature("Alice"));
 
 		round.set_prevoted_index();
 
-		round
-			.import_prevote(&chain, Prevote::new("EA", 7), "Eve", Signature("Eve"))
-			.unwrap();
+		round.import_prevote(&chain, Prevote::new("EA", 7), "Eve", Signature("Eve"));
 
-		round
-			.import_precommit(&chain, "Eve", vec![(Precommit::new("EA", 7), Signature("Eve"))])
-			.unwrap();
+		round.import_precommit(&chain, Precommit::new("EA", 7), "Eve", Signature("Eve"));
 
-		round
-			.import_prevote(&chain, Prevote::new("EC", 10), "Alice", Signature("Alice"))
-			.unwrap();
+		round.import_prevote(&chain, Prevote::new("EC", 9), "Alice", Signature("Alice"));
 
 		round.set_precommitted_index();
 
@@ -949,7 +1034,7 @@ mod tests {
 						id: "Eve"
 					},
 					SignedMessage {
-						message: Message::Prevote(Prevote { target_hash: "EC", target_number: 10 }),
+						message: Message::Prevote(Prevote { target_hash: "EC", target_number: 9 }),
 						signature: Signature("Alice"),
 						id: "Alice"
 					},

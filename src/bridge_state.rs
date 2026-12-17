@@ -47,7 +47,7 @@ pub(crate) struct LatterView<H, N>(Arc<Bridged<H, N>>);
 
 impl<H, N> LatterView<H, N> {
 	/// Fetch a handle to the last round-state.
-	pub(crate) fn get(&self, cx: &mut Context) -> RwLockReadGuard<RoundState<H, N>> {
+	pub(crate) fn get(&self, cx: &mut Context) -> RwLockReadGuard<'_, RoundState<H, N>> {
 		self.0.waker.register(cx.waker());
 		self.0.inner.read()
 	}
